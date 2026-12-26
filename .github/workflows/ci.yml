@@ -25,9 +25,10 @@ jobs:
           blood test --show-output
           mkdir -p dist
           blood build zapd.cli.main -o dist/zapd
-          ./dist/zapd bench --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['lossless'] and d['version']=='0.9.0'"
+          ./dist/zapd bench --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['lossless'] and d['version']=='1.0.0'"
           ./dist/zapd lint --text "Sys 2026-12-26T22:00:00Z" --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert not d['clean'] and d['errors']>=1"
           ./dist/zapd compile anthropic --model claude-sonnet-4 --system "Rules" --user "Hi" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['provider']=='anthropic' and d['cache_breakpoints_emitted']>=1"
+          python3 python/test_proxy_failover.py
           blood build zapd --emit cdylib --emit-header dist/zapd.h -o dist/libzapd.so
           clang -std=c11 -I dist -I c_integration c_integration/test_c_abi.c dist/libzapd.so -Wl,-rpath,'$ORIGIN' -o dist/test_c_abi
           ./dist/test_c_abi
@@ -54,9 +55,10 @@ jobs:
           blood test --show-output
           mkdir -p dist
           blood build zapd.cli.main -o dist/zapd
-          ./dist/zapd bench --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['lossless'] and d['version']=='0.9.0'"
+          ./dist/zapd bench --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['lossless'] and d['version']=='1.0.0'"
           ./dist/zapd lint --text "Sys 2026-12-26T22:00:00Z" --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert not d['clean'] and d['errors']>=1"
           ./dist/zapd compile anthropic --model claude-sonnet-4 --system "Rules" --user "Hi" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['provider']=='anthropic' and d['cache_breakpoints_emitted']>=1"
+          python3 python/test_proxy_failover.py
           blood build zapd --emit cdylib --emit-header dist/zapd.h -o dist/libzapd.dylib
           clang -std=c11 -I dist -I c_integration c_integration/test_c_abi.c dist/libzapd.dylib -Wl,-rpath,@executable_path -o dist/test_c_abi
           ./dist/test_c_abi
@@ -86,9 +88,10 @@ jobs:
           blood test --show-output
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           blood build zapd.cli.main -o dist\zapd.exe
-          .\dist\zapd.exe bench --json | python -c "import json,sys; d=json.load(sys.stdin); assert d['lossless'] and d['version']=='0.9.0'"
+          .\dist\zapd.exe bench --json | python -c "import json,sys; d=json.load(sys.stdin); assert d['lossless'] and d['version']=='1.0.0'"
           .\dist\zapd.exe lint --text "Sys 2026-12-26T22:00:00Z" --json | python -c "import json,sys; d=json.load(sys.stdin); assert not d['clean'] and d['errors']>=1"
           .\dist\zapd.exe compile anthropic --model claude-sonnet-4 --system "Rules" --user "Hi" | python -c "import json,sys; d=json.load(sys.stdin); assert d['provider']=='anthropic' and d['cache_breakpoints_emitted']>=1"
+          python python\test_proxy_failover.py
           blood build zapd --emit cdylib --emit-header dist\zapd.h -o dist\zapd.dll
           clang -std=c11 -I dist -I c_integration c_integration\test_c_abi.c dist\zapd.lib -o dist\test_c_abi.exe
           .\dist\test_c_abi.exe

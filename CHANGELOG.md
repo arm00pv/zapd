@@ -2,6 +2,14 @@
 
 All notable changes to **ZapD** are documented here.
 
+## [v1.0.0] — 2026-12-26
+- **Unified Prefill + Decode Live Console (`/ui`) & Prometheus Telemetry:**
+  - Upgraded `/ui`, `/metrics`, and `/metrics/prometheus` to surface both **Prefill Auto-Healing** (`zapd_proxy_requests_total`, `zapd_proxy_chat_healed_total`, `zapd_proxy_lines_healed_total`, `zapd_proxy_prefix_hits_total`, `zapd_proxy_failovers_total`) and **Decode Speculation** (`zapd_mean_tau_milli`, channel wins, `ctxir` SAM hits) in one unified zero-dependency dashboard.
+- **Automated Multi-Replica HRW Failover & SSE Integration Suite (`python/test_proxy_failover.py`):**
+  - Verifies zero-regex auto-healing, sticky BLAKE3 HRW primary affinity, mid-flight primary crash -> instant failover to survivor replica (HTTP 200), live SSE chunk pass-through, and Prometheus/UI counters across Windows, Linux, and macOS CI!
+- **Complete CLI Polish (`zapd help`):** Added full command usage screen covering `bench`, `proxy`, `serve`, `stdio`, `inspect`, `lint`, `heal`, `compile`, `hash`, and `version`.
+- **1.0 Production Readiness:** Zero external runtime dependencies, zero `std.Unsafe`, `ok: 0 lint findings`, **30/30 native Blood tests** (`1,720` `pkg/verify` trials), Clang C11 `llama.cpp` adapter, Python lossless KV-rollback tests, and native prebuilt binaries across Windows x86-64, Linux x86-64, and macOS arm64.
+
 ## [v0.9.0] — 2026-12-26
 - **Native Blood Provider Compilers (`src/compile.blood`):**
   - Compiles `ctxir` 5-Strata `ContextFrame`s into cache-breakpoint-aware wire JSON for **OpenAI** (`prompt_cache_key`), **Anthropic** (`cache_control: {"type":"ephemeral"}`), **Gemini** (`systemInstruction` + `functionDeclarations`), **Bedrock** (`cachePoint: {"type":"default"}`), and **Ollama** (`/v1/chat/completions`).

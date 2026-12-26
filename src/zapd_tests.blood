@@ -306,7 +306,7 @@ test "server: stateful HTTP router handles ingest, propose, commit, metrics, and
 
     let ui = zapd.server.handle_request(mut eng, "GET", "/ui", "")
     assert ui.status_code == 200
-    assert ui.body.contains("ZapD Sidecar")
+    assert ui.body.contains("ZapD Unified Console") && ui.body.contains("HRW Replica Failovers")
 }
 
 test "controller: Shannon entropy approximation matches analytical bounds" {
@@ -387,7 +387,7 @@ test "verify: property proof of Mode 2 MicroHead bounded weights and exact singl
 test "stdio: persistent NDJSON worker dispatches ingest, propose, commit, metrics, and quit" {
     let eng = zapd.engine.ZapEngine.new(zapd.controller.ZapConfig {})
     let (ok1, r1) = zapd.stdio_worker.dispatch_ndjson_line(mut eng, "{\"op\":\"health\"}")
-    assert ok1 && r1.contains("0.9.0")
+    assert ok1 && r1.contains("1.0.0")
 
     let (ok2, r2) = zapd.stdio_worker.dispatch_ndjson_line(
         mut eng,

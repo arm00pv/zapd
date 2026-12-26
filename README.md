@@ -49,7 +49,20 @@ Running **Rust `ctxir-proxy` (`v1.18.0`)** + **Native Blood `zapd.exe serve` (`v
 - **From DSpark & PARD-2:** **Confidence-Scheduled Dynamic Block Sizing** (the *Zap Controller*) adapting $L \in [L_{\min}, L_{\max}]$ from live target entropy, rolling prefix survival $\hat{\alpha}$, and hardware/batch roofline load — emitting `EscalationHint` signals for `ctxir`'s `EscalationRouter`.
 - **From Blood (`pkg/verify` + `cdylib` + `std.sys.Net`):**
   - **1,620+ randomized property-based proofs** via `pkg/verify` proving stratum ordering, 100% lossless greedy + multi-branch tree verification, exact KV-cache rollback (`accepted + rollback == draft_len`, `next_kv_len == prev_kv_len + emitted`), UTF-8 safe byte-prefix alignment, `PrefixDiffHealer` prefix-hash stability, prefix-safe compaction, and stochastic rejection-sampling bounds.
-  - Compiles to a standalone native executable (`zapd.exe`), a **zero-dependency HTTP/1.1 sidecar** (`zapd serve` with `/ui` & `/metrics/prometheus`), and a **zero-`Unsafe` C-ABI shared library** (`zapd.dll` + auto-generated `zapd.h`).
+  - Compiles to a standalone native executable (`zapd` / `zapd.exe`), a **zero-dependency Auto-Healing OpenAI/Ollama Reverse Proxy** (`zapd proxy`), a **zero-dependency HTTP/1.1 sidecar** (`zapd serve` with unified Prefill+Decode `/ui` & `/metrics/prometheus`), a **zero-TCP NDJSON worker** (`zapd stdio`), and a **zero-`Unsafe` C-ABI shared library** (`zapd.dll` / `libzapd.so` / `libzapd.dylib` + auto-generated `zapd.h`).
+
+### `v1.0.0` CLI Quick Reference
+
+| Command | What It Does |
+| :--- | :--- |
+| `zapd proxy --port 8791 --upstream http://127.0.0.1:11434` | Start pure-Blood auto-healing OpenAI/Ollama reverse proxy with BLAKE3 HRW failover + unified `/ui` |
+| `zapd serve --port 8790` | Start HTTP/1.1 Keep-Alive sidecar (`/zap/*`, `/ctx/*`, `/metrics/prometheus`, `/ui`) |
+| `zapd stdio` | Start zero-TCP persistent NDJSON worker (`55 µs/call` RTT) |
+| `zapd inspect <model.gguf> [--json]` | Inspect GGUF v2/v3 header (`256 KiB` `pread`) & auto-calibrate roofline block width $L$ |
+| `zapd lint <file \| --text TEXT> [--strict] [--json]` | Statically lint prompts for KV-cache-busting timestamps, UUIDs, and request markers |
+| `zapd heal <file1> [file2] [--json]` | Run zero-regex `PrefixDiffHealer` to isolate mutating system lines into `Ephemeral` |
+| `zapd compile <openai\|anthropic\|gemini\|bedrock\|ollama> ...` | Compile `ctxir` 5-Strata frame into cache-breakpoint-aware provider JSON |
+| `zapd bench [--json]` | Run offline lossless `ctxir` + ZapD multi-turn benchmark |
 
 ---
 

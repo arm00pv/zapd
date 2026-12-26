@@ -255,7 +255,7 @@ pub fn serve_proxy(
     let eng = zapd.engine.ZapEngine.new(cfg)
     let stats = ProxyStats.new()
 
-    std.sys.Stdio.write_out("ZapD v0.9.0 Auto-Healing Reverse Proxy + Sidecar (Blood Native)\n")?
+    std.sys.Stdio.write_out("ZapD v1.0.0 Auto-Healing Reverse Proxy + Sidecar (Blood Native)\n")?
     std.sys.Stdio.write_out("  Listen    : http://127.0.0.1:${port}\n")?
     for i in 0..endpoints.len() {
         std.sys.Stdio.write_out("  Upstream ${i} : ${endpoints[i].raw_url}\n")?
@@ -310,6 +310,10 @@ pub fn serve_proxy(
                                     stats.prefix_cache_hits += 1
                                 }
                                 stats.last_prefix_hash = p_hash.clone()
+                                eng.proxy_chat_healed = stats.chat_requests_healed
+                                eng.proxy_lines_healed = stats.total_lines_healed
+                                eng.proxy_prefix_hits = stats.prefix_cache_hits
+                                eng.proxy_last_prefix_hash = p_hash.clone()
                             }
                         }
 
@@ -327,6 +331,8 @@ pub fn serve_proxy(
                                 if forward_to_replica(conn, ep, fwd_req) {
                                     stats.requests_forwarded += 1
                                     if ri > 0 { stats.replica_failovers += 1 }
+                                    eng.proxy_requests_forwarded = stats.requests_forwarded
+                                    eng.proxy_failovers = stats.replica_failovers
                                     break true
                                 }
                             }

@@ -135,6 +135,18 @@ priv fn metrics_json(eng: zapd.engine.ZapEngine) -> str {
     out.push_u64(m.microhead_wins)
     out.push_str(",\"microhead_updates\":")
     out.push_u64(m.microhead_updates)
+    out.push_str(",\"proxy_requests_forwarded\":")
+    out.push_u64(m.proxy_requests_forwarded)
+    out.push_str(",\"proxy_chat_healed\":")
+    out.push_u64(m.proxy_chat_healed)
+    out.push_str(",\"proxy_lines_healed\":")
+    out.push_u64(m.proxy_lines_healed)
+    out.push_str(",\"proxy_prefix_hits\":")
+    out.push_u64(m.proxy_prefix_hits)
+    out.push_str(",\"proxy_failovers\":")
+    out.push_u64(m.proxy_failovers)
+    out.push_str(",\"proxy_last_prefix_hash\":")
+    zapd.ir.push_json_str(mut out, m.proxy_last_prefix_hash)
     out.push_byte('}')
     out.to_str() ?? "{}"
 }
@@ -182,6 +194,26 @@ priv fn metrics_prometheus(eng: zapd.engine.ZapEngine) -> str {
     out.push_str("# TYPE zapd_microhead_updates_total counter\n")
     out.push_str("zapd_microhead_updates_total ")
     out.push_u64(m.microhead_updates)
+    out.push_str("\n# HELP zapd_proxy_requests_total Total OpenAI/Ollama requests forwarded by ZapD proxy\n")
+    out.push_str("# TYPE zapd_proxy_requests_total counter\n")
+    out.push_str("zapd_proxy_requests_total ")
+    out.push_u64(m.proxy_requests_forwarded)
+    out.push_str("\n# HELP zapd_proxy_chat_healed_total Total chat requests auto-healed by PrefixDiffHealer\n")
+    out.push_str("# TYPE zapd_proxy_chat_healed_total counter\n")
+    out.push_str("zapd_proxy_chat_healed_total ")
+    out.push_u64(m.proxy_chat_healed)
+    out.push_str("\n# HELP zapd_proxy_lines_healed_total Total volatile lines relocated to Ephemeral\n")
+    out.push_str("# TYPE zapd_proxy_lines_healed_total counter\n")
+    out.push_str("zapd_proxy_lines_healed_total ")
+    out.push_u64(m.proxy_lines_healed)
+    out.push_str("\n# HELP zapd_proxy_prefix_hits_total Consecutive stable prefix cache hits across proxy turns\n")
+    out.push_str("# TYPE zapd_proxy_prefix_hits_total counter\n")
+    out.push_str("zapd_proxy_prefix_hits_total ")
+    out.push_u64(m.proxy_prefix_hits)
+    out.push_str("\n# HELP zapd_proxy_failovers_total BLAKE3 HRW upstream replica failovers\n")
+    out.push_str("# TYPE zapd_proxy_failovers_total counter\n")
+    out.push_str("zapd_proxy_failovers_total ")
+    out.push_u64(m.proxy_failovers)
     out.push_byte('\n')
     out.to_str() ?? ""
 }
@@ -210,8 +242,9 @@ priv fn dashboard_html() -> str {
 </head>
 <body>
 <div class="wrap">
-  <h1>ZapD Sidecar</h1>
-  <div class="sub">Universal Block-Parallel Speculative Decoder + ctxir 5-Strata IR &middot; Native Blood v0.9.0</div>
+  <h1>ZapD Unified Console</h1>
+  <div class="sub">Prefill Auto-Healing Proxy (ctxir 5-Strata IR) + Block-Parallel Lossless Decoder &middot; Native Blood v1.0.0</div>
+  <div class="lbl" style="margin:0 0 10px;">Decode Engine (Block-Parallel Speculation)</div>
   <div class="grid">
     <div class="card"><div class="lbl">Mean &tau; (tok/pass)</div><div class="val accent" id="tau">1.00x</div></div>
     <div class="card"><div class="lbl">Accept Rate</div><div class="val" id="acc">0%</div></div>
@@ -219,6 +252,15 @@ priv fn dashboard_html() -> str {
     <div class="card"><div class="lbl">Verified Tokens</div><div class="val" id="emit">0</div></div>
     <div class="card"><div class="lbl">ctxir SAM Cache Hits</div><div class="val accent" id="hits">0</div></div>
     <div class="card"><div class="lbl">Verify Steps</div><div class="val" id="steps">0</div></div>
+  </div>
+  <div class="lbl" style="margin:18px 0 10px;">Prefill Gateway (Zero-Regex PrefixDiffHealer + BLAKE3 HRW Proxy)</div>
+  <div class="grid">
+    <div class="card"><div class="lbl">Forwarded Requests</div><div class="val" id="p_req">0</div></div>
+    <div class="card"><div class="lbl">Prompts Healed</div><div class="val accent" id="p_heal">0</div></div>
+    <div class="card"><div class="lbl">Volatile Lines Relocated</div><div class="val" id="p_lines">0</div></div>
+    <div class="card"><div class="lbl">Prefix Cache Hits</div><div class="val accent" id="p_hits">0</div></div>
+    <div class="card"><div class="lbl">HRW Replica Failovers</div><div class="val" id="p_fail">0</div></div>
+    <div class="card"><div class="lbl">Active Prefix Hash</div><div class="val" style="font-size:1rem;font-family:monospace;" id="p_hash">&mdash;</div></div>
   </div>
   <div class="card">
     <div class="lbl" style="margin-bottom:12px;">Draft Channel Wins (DFlash2 + DSpark + SAM Fusion)</div>
@@ -239,6 +281,13 @@ async function tick(){
     document.getElementById('emit').textContent = m.total_emitted;
     document.getElementById('hits').textContent = m.sam_cache_hits;
     document.getElementById('steps').textContent = m.steps;
+    document.getElementById('p_req').textContent = m.proxy_requests_forwarded || 0;
+    document.getElementById('p_heal').textContent = m.proxy_chat_healed || 0;
+    document.getElementById('p_lines').textContent = m.proxy_lines_healed || 0;
+    document.getElementById('p_hits').textContent = m.proxy_prefix_hits || 0;
+    document.getElementById('p_fail').textContent = m.proxy_failovers || 0;
+    const h = m.proxy_last_prefix_hash || '';
+    document.getElementById('p_hash').textContent = h ? h.slice(0, 16) + '...' : '—';
     const tot = Math.max(1, m.hot_sam_wins + m.structural_wins + m.warm_sam_wins + m.transition_wins + (m.microhead_wins || 0));
     const set = (b,c,v) => { document.getElementById(b).style.width = ((v*100)/tot).toFixed(1)+'%'; document.getElementById(c).textContent = v; };
     set('b_hot','c_hot',m.hot_sam_wins); set('b_str','c_str',m.structural_wins);
@@ -256,7 +305,7 @@ tick(); setInterval(tick, 1000);
 /// Separated from socket I/O so it can be unit-tested deterministically with zero network overhead!
 pub fn handle_request(mut eng: zapd.engine.ZapEngine, method: str, path: str, body: str) -> HttpResponse {
     if method == "GET" && path == "/health" {
-        return ok_json("{\"status\":\"ok\",\"engine\":\"zapd-blood\",\"version\":\"0.9.0\"}")
+        return ok_json("{\"status\":\"ok\",\"engine\":\"zapd-blood\",\"version\":\"1.0.0\"}")
     }
     if method == "GET" && path == "/metrics" {
         return ok_json(metrics_json(eng))

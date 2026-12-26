@@ -24,6 +24,12 @@ pub struct ZapMetrics {
     pub transition_wins: u64
     pub microhead_wins: u64
     pub microhead_updates: u64
+    pub proxy_requests_forwarded: u64
+    pub proxy_chat_healed: u64
+    pub proxy_lines_healed: u64
+    pub proxy_prefix_hits: u64
+    pub proxy_failovers: u64
+    pub proxy_last_prefix_hash: str
 }
 
 pub struct ZapEngine {
@@ -44,6 +50,12 @@ pub struct ZapEngine {
     pub structural_wins: u64
     pub transition_wins: u64
     pub microhead_wins: u64
+    pub proxy_requests_forwarded: u64
+    pub proxy_chat_healed: u64
+    pub proxy_lines_healed: u64
+    pub proxy_prefix_hits: u64
+    pub proxy_failovers: u64
+    pub proxy_last_prefix_hash: str
 }
 
 pub fn ZapEngine.new(config: zapd.controller.ZapConfig) -> ZapEngine {
@@ -69,6 +81,12 @@ pub fn ZapEngine.new(config: zapd.controller.ZapConfig) -> ZapEngine {
         structural_wins: 0
         transition_wins: 0
         microhead_wins: 0
+        proxy_requests_forwarded: 0
+        proxy_chat_healed: 0
+        proxy_lines_healed: 0
+        proxy_prefix_hits: 0
+        proxy_failovers: 0
+        proxy_last_prefix_hash: ""
     }
 }
 
@@ -288,6 +306,12 @@ pub fn ZapEngine.metrics(eng: ZapEngine) -> ZapMetrics {
         transition_wins: eng.transition_wins
         microhead_wins: eng.microhead_wins
         microhead_updates: eng.micro_head.updates
+        proxy_requests_forwarded: eng.proxy_requests_forwarded
+        proxy_chat_healed: eng.proxy_chat_healed
+        proxy_lines_healed: eng.proxy_lines_healed
+        proxy_prefix_hits: eng.proxy_prefix_hits
+        proxy_failovers: eng.proxy_failovers
+        proxy_last_prefix_hash: eng.proxy_last_prefix_hash.clone()
     }
 }
 
