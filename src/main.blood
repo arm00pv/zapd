@@ -20,9 +20,18 @@ priv fn fmt_x100(val: u64) -> str {
     }
 }
 
-priv fn run_bench() needs { std.sys.Stdio } fails { std.sys.IoError, zapd.ir.IrError } {
-    print_line("ZapD v0.6.0 (Blood Native) -- Universal Block-Parallel Decoder + ctxir 5-Strata IR")?
-    print_line("==================================================================================")?
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == flag { return true }
+    }
+    false
+}
+
+priv fn run_bench(as_json: bool) needs { std.sys.Stdio } fails { std.sys.IoError, zapd.ir.IrError } {
+    if !as_json {
+        print_line("ZapD v0.7.0 (Blood Native) -- Universal Block-Parallel Decoder + ctxir 5-Strata IR")?
+        print_line("==================================================================================")?
+    }
 
     // Build a realistic multi-turn coding + MCP tool-call ContextFrame using ctxir's 5 Cache Strata.
     let tool_read = zapd.ir.ToolDef.new(
@@ -71,11 +80,15 @@ priv fn run_bench() needs { std.sys.Stdio } fails { std.sys.IoError, zapd.ir.IrE
     let chain2 = frame_turn2.prefix_chain()
     let pmatch = zapd.ir.compare_prefix_chains(chain1, chain2)
     let hit_pct = (pmatch.prefix_hit_ratio * 100.0).to_u64()
+    let h1 = frame_turn1.stable_prefix_hash()
+    let h2 = frame_turn2.stable_prefix_hash()
 
-    print_line("ctxir Stable Prefix Hash (Turn 1): ${frame_turn1.stable_prefix_hash()}")?
-    print_line("ctxir Stable Prefix Hash (Turn 2): ${frame_turn2.stable_prefix_hash()}")?
-    print_line("ctxir Turn1 -> Turn2 Prefix Reuse: ${hit_pct}% (${pmatch.matched_blocks}/${pmatch.total_right_blocks} blocks matched)")?
-    print_line("")?
+    if !as_json {
+        print_line("ctxir Stable Prefix Hash (Turn 1): ${h1}")?
+        print_line("ctxir Stable Prefix Hash (Turn 2): ${h2}")?
+        print_line("ctxir Turn1 -> Turn2 Prefix Reuse: ${hit_pct}% (${pmatch.matched_blocks}/${pmatch.total_right_blocks} blocks matched)")?
+        print_line("")?
+    }
 
     let cfg = zapd.controller.ZapConfig { min_block_len: 2, max_block_len: 32, batch_size: 1 }
     let eng = zapd.engine.ZapEngine.new(cfg)
@@ -86,6 +99,34 @@ priv fn run_bench() needs { std.sys.Stdio } fails { std.sys.IoError, zapd.ir.IrE
 
     let r1 = zapd.engine.run_lossless_sim(mut eng, "Turn 1: Code Edit + MCP Tool Call", frame_turn1, target_code_edit, 0)
     let r2 = zapd.engine.run_lossless_sim(mut eng, "Turn 2: Warm SAM + Prefix Cache Hit", frame_turn2, target_turn2_out, hit_pct)
+    let m = eng.metrics()
+
+    if as_json {
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_str("{\"version\":\"0.7.0\",\"stable_prefix_hash\":")
+        zapd.ir.push_json_str(mut out, h1)
+        out.push_str(",\"prefix_reuse_pct\":")
+        out.push_u64(hit_pct)
+        out.push_str(",\"turn1_speedup_x100\":")
+        out.push_u64(r1.speedup_x100)
+        out.push_str(",\"turn2_speedup_x100\":")
+        out.push_u64(r2.speedup_x100)
+        out.push_str(",\"lossless\":")
+        if r1.exact_lossless && r2.exact_lossless { out.push_str("true") } else { out.push_str("false") }
+        out.push_str(",\"total_steps\":")
+        out.push_u64(m.steps)
+        out.push_str(",\"total_emitted\":")
+        out.push_u64(m.total_emitted)
+        out.push_str(",\"mean_tau_milli\":")
+        out.push_u64(m.mean_tau_milli)
+        out.push_str(",\"sam_cache_hits\":")
+        out.push_u64(m.sam_cache_hits)
+        out.push_str(",\"microhead_wins\":")
+        out.push_u64(m.microhead_wins)
+        out.push_byte('}')
+        print_line(out.to_str() ?? "{}")?
+        return
+    }
 
     print_line("Workload 1: ${r1.workload_name}")?
     print_line("  Target tokens: ${r1.total_target_tokens} | AR passes: ${r1.autoregressive_passes} | ZapD passes: ${r1.zapd_passes}")?
@@ -97,7 +138,6 @@ priv fn run_bench() needs { std.sys.Stdio } fails { std.sys.IoError, zapd.ir.IrE
     print_line("  Mean accepted+bonus tau: ${fmt_x100(r2.mean_tau_x100)} tok/pass (${fmt_x100(r2.speedup_x100)}x fewer target forward passes) | Lossless: ${r2.exact_lossless}")?
     print_line("  ctxir Prefix Cache Hit: ${r2.prefix_hit_pct}% | O(1) Prefix-Keyed SAM Cache Hits: ${r2.sam_cache_hits}")?
 
-    let m = eng.metrics()
     print_line("")?
     print_line("Aggregate ZapD Engine Telemetry:")?
     print_line("  Total steps: ${m.steps} | Emitted: ${m.total_emitted} | Accepted: ${m.total_accepted}/${m.total_drafted} (${m.accept_rate_milli / 10}%)")?
@@ -109,30 +149,68 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         let cmd: str = if args.len() > 0 { args[0] } else { "bench" }
+        let as_json = has_flag(args, "--json")
         let res = try {
             if cmd == "version" || cmd == "--version" {
-                print_line("zapd 0.6.0 (Blood native universal block-parallel speculative decoder + ctxir IR)")?
+                print_line("zapd 0.7.0 (Blood native universal block-parallel speculative decoder + ctxir IR)")?
             } else if cmd == "inspect" {
                 if args.len() < 2 {
-                    print_line("usage: zapd inspect <model.gguf> [--batch-size N]")?
+                    print_line("usage: zapd inspect <model.gguf> [--batch-size N] [--json]")?
                     return 2
                 }
                 let path = args[1]
-                let batch_size: u64 = if args.len() > 3 && args[2] == "--batch-size" {
-                    std.num.parse_u64(args[3]) ?? 1
-                } else {
-                    1
+                let batch_size: u64 = 1
+                for idx in 2..args.len() {
+                    if args[idx] == "--batch-size" && idx + 1 < args.len() {
+                        batch_size = std.num.parse_u64(args[idx + 1]) ?? 1
+                    }
                 }
                 let summary = zapd.gguf.inspect_gguf_file(path)?
                 let rec = zapd.gguf.calibrate_roofline(summary, batch_size)
-                let size_mb = summary.file_size_bytes / 1_048_576
-                print_line("ZapD GGUF Inspector & Roofline Auto-Calibrator (Blood Native)")?
-                print_line("  File          : ${path} (${size_mb} MiB)")?
-                print_line("  GGUF Header   : v${summary.version} | tensors=${summary.tensor_count} | kv_pairs=${summary.kv_count}")?
-                print_line("  Model         : ${summary.name} (arch=${summary.architecture}, file_type=${summary.file_type})")?
-                print_line("  Dimensions    : layers=${summary.block_count} | emb=${summary.embedding_length} | heads=${summary.head_count} | ctx=${summary.context_length}")?
-                print_line("  ZapD Roofline : batch=${batch_size} -> min_block=${rec.recommended_min_block}, max_block=${rec.recommended_max_block}, tree_branches=${rec.recommended_tree_branches}")?
-                print_line("  Est. KV/token : ${rec.estimated_kv_bytes_per_tok} bytes (FP16 upper bound)")?
+                if as_json {
+                    let out = std.bytes.Bytes.with_capacity(384)
+                    out.push_str("{\"file\":")
+                    zapd.ir.push_json_str(mut out, path)
+                    out.push_str(",\"file_size_bytes\":")
+                    out.push_u64(summary.file_size_bytes)
+                    out.push_str(",\"gguf_version\":")
+                    out.push_u64(summary.version.to_u64())
+                    out.push_str(",\"tensor_count\":")
+                    out.push_u64(summary.tensor_count)
+                    out.push_str(",\"kv_count\":")
+                    out.push_u64(summary.kv_count)
+                    out.push_str(",\"architecture\":")
+                    zapd.ir.push_json_str(mut out, summary.architecture)
+                    out.push_str(",\"name\":")
+                    zapd.ir.push_json_str(mut out, summary.name)
+                    out.push_str(",\"layers\":")
+                    out.push_u64(summary.block_count)
+                    out.push_str(",\"embedding_length\":")
+                    out.push_u64(summary.embedding_length)
+                    out.push_str(",\"head_count\":")
+                    out.push_u64(summary.head_count)
+                    out.push_str(",\"context_length\":")
+                    out.push_u64(summary.context_length)
+                    out.push_str(",\"recommended_min_block\":")
+                    out.push_u64(rec.recommended_min_block)
+                    out.push_str(",\"recommended_max_block\":")
+                    out.push_u64(rec.recommended_max_block)
+                    out.push_str(",\"recommended_tree_branches\":")
+                    out.push_u64(rec.recommended_tree_branches)
+                    out.push_str(",\"estimated_kv_bytes_per_tok\":")
+                    out.push_u64(rec.estimated_kv_bytes_per_tok)
+                    out.push_byte('}')
+                    print_line(out.to_str() ?? "{}")?
+                } else {
+                    let size_mb = summary.file_size_bytes / 1_048_576
+                    print_line("ZapD GGUF Inspector & Roofline Auto-Calibrator (Blood Native)")?
+                    print_line("  File          : ${path} (${size_mb} MiB)")?
+                    print_line("  GGUF Header   : v${summary.version} | tensors=${summary.tensor_count} | kv_pairs=${summary.kv_count}")?
+                    print_line("  Model         : ${summary.name} (arch=${summary.architecture}, file_type=${summary.file_type})")?
+                    print_line("  Dimensions    : layers=${summary.block_count} | emb=${summary.embedding_length} | heads=${summary.head_count} | ctx=${summary.context_length}")?
+                    print_line("  ZapD Roofline : batch=${batch_size} -> min_block=${rec.recommended_min_block}, max_block=${rec.recommended_max_block}, tree_branches=${rec.recommended_tree_branches}")?
+                    print_line("  Est. KV/token : ${rec.estimated_kv_bytes_per_tok} bytes (FP16 upper bound)")?
+                }
             } else if cmd == "stdio" {
                 let batch_size: u64 = 1
                 if args.len() > 2 && args[1] == "--batch-size" {
@@ -162,7 +240,7 @@ pub fn main() -> u8 {
                 print_line("block_canonical=${f.ordered_blocks()[0].canonical_json()}")?
                 print_line("root_prefix_hash=${f.root_prefix_hash()}")?
             } else {
-                run_bench()?
+                run_bench(as_json)?
             }
         } catch {
             e => {

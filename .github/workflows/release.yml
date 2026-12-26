@@ -17,7 +17,7 @@ jobs:
       - name: Install Blood
         run: |
           curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh
+          sh install.sh --version 0.0.24 || sh install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Verify & Build Release Artifacts
         run: |
@@ -52,7 +52,7 @@ jobs:
       - name: Install Blood
         run: |
           curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh
+          sh install.sh --version 0.0.24 || sh install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Verify & Build Release Artifacts
         run: |
@@ -89,7 +89,7 @@ jobs:
         run: |
           $tmp = Join-Path $env:TEMP "install-blood.ps1"
           Invoke-WebRequest -UseBasicParsing "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1" -OutFile $tmp
-          pwsh -File $tmp -Version latest
+          pwsh -File $tmp -Version 0.0.24
           "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Verify & Build Release Artifacts
         shell: pwsh

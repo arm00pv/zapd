@@ -1,0 +1,34 @@
+# Changelog
+
+All notable changes to **ZapD** are documented here.
+
+## [v0.7.0] — 2026-12-26
+- **Machine-Readable CLI (`--json`):** Added `--json` output to `zapd bench` and `zapd inspect <model.gguf>` for CI gates (`ctxir-gate`) and automated telemetry pipelines.
+- **Cross-Tokenizer Spillover Demo:** Added `python/zapd_cross_tokenizer.py` proving warm-session draft transfer across completely different LLM families & tokenizers (`lfm3:latest` → `deepseek-v4.1-flash:1214-cloud`) via `zapd_byte_propose`.
+- **Deterministic Rate-Limit-Proof CI:** Pinned Blood `0.0.24` across Windows, Linux, and macOS CI/Release workflows to eliminate anonymous GitHub API `/releases/latest` rate-limit flakes.
+- **Documentation:** Added `docs/ARCHITECTURE.md` (with Mermaid system diagram) and `CHANGELOG.md`.
+
+## [v0.6.0] — 2026-12-26
+- **Cross-Tokenizer UTF-8 Byte-Level Zapper (`src/byte_align.blood`):** Added `ByteSuffixAutomaton` + `utf8_safe_prefix_len` (proven never to split multi-byte UTF-8 scalars via 150 `pkg/verify` trials), exported via `@export("zapd_byte_propose")`, `POST /zap/byte_propose`, and `zapd stdio`.
+- **Expanded C/C++ `llama.cpp` Adapter:** Added `zapd_llama_propose_tree`, `zapd_llama_commit_tree`, `zapd_llama_byte_propose`, and `c_integration/CMakeLists.txt` (`INTERFACE` target).
+- **Latency & Tests:** 20/20 Blood tests (1,420 `pkg/verify` trials), `37.8 µs/call` DLL, `55.0 µs/call` persistent `zapd stdio`.
+
+## [v0.5.0] — 2026-12-26
+- **Native C/C++ `llama.cpp` Integration:** Added header-only `c_integration/zapd_llama_adapter.h` and Clang C11 link test (`c_integration/test_c_abi.c`) verified on Windows & Linux CI.
+- **Zero-Dep Native Blood GGUF v2/v3 Inspector (`src/gguf.blood`):** Added `zapd inspect <model.gguf>` reading only the 256 KiB header via `std.sys.Fs.read_at` and auto-calibrating ZapD's roofline config (live-verified on 905 MiB local Ollama GGUF blobs).
+
+## [v0.4.0] — 2026-12-26
+- **Fast-Path C-ABI DLL:** Lazy Mode 2 fallback cut stateless DLL latency 4.8x (`207 µs` → `43 µs/call`).
+- **Zero-TCP Persistent Worker (`zapd stdio`):** Added `src/stdio_worker.blood` + `python/zapd_stdio_client.py` (`79.9 µs/call`, 60x faster than non-keep-alive HTTP).
+- **HTTP/1.1 Keep-Alive:** Upgraded `src/server.blood` to serve persistent keep-alive connections.
+- **Live 763B Cloud Verification & Free GPU Notebook:** Measured `6.22x` aggregate lossless pass reduction on `deepseek-v4.1-flash:1214-cloud`, added 1-click Google Colab Free T4 GPU notebook (`notebooks/ZapD_Free_GPU_Benchmark.ipynb`), multi-vendor GPU auto-detection (`cuda`/`xpu`/`mps`/`cpu`), and GRPO RL + LoCoMo benchmarks (`python/zapd_rl_locomo_bench.py`).
+
+## [v0.3.0] — 2026-12-26
+- **Mode 2 Online Self-Distilling Micro-Head (`src/microhead.blood`):** 8-horizon parallel skip-gram predictor with live error-driven rejection penalties (zero offline training).
+- **macOS arm64 CI & Release Target + Package Managers:** Added Apple Silicon arm64 native builds (`libzapd.dylib`), `scripts/install.sh` / `scripts/install.ps1`, and live manifests in `arm00pv/scoop-bucket` and `arm00pv/homebrew-tap`.
+
+## [v0.2.0] — 2026-12-26
+- **Fixed-Point Shannon Entropy (`zapd_entropy_milli`):** Exact artanh approximation (`<= 1 milli-nat` error across `[1..1000]`), 4,096-token sliding prompt window, `python/zapd_hf_decoder.py`, `python/zapd_engine_adapter.py`, `python/test_zapd_v02.py`, and automated GitHub Releases.
+
+## [v0.1.0] — 2026-12-26
+- Initial native Blood release: `ctxir` 5-Strata Context IR with byte-for-byte BLAKE3 parity against Rust `ctxir-core`, Stratum-Weighted SAM (`prev_endpos`), DFlash2/DSpark Candidate Path Selector & `DraftTree`, Confidence-Scheduled Zap Controller, zero-dep HTTP/1.1 sidecar with `/ui` & Prometheus, and zero-`Unsafe` C-ABI DLL + `zapd.h`.
