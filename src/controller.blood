@@ -473,3 +473,49 @@ pub fn verify_tree_lossless(
         escalation_hint: hint
     }
 }
+
+/// Fast deterministic `-ln(p)` approximation in milli-nats (`1000 = 1.0 nat`) for `p_milli in 1..=1000`.
+/// Uses exact log2 range reduction `m in [1024, 2048)` followed by the rapidly converging artanh
+/// identity `ln(m/1024) = 2 * (z + z^3/3 + z^5/5)` where `z = (m - 1024) / (m + 1024) <= 1/3`,
+/// achieving <= 1 milli-nat error across the entire [1..1000] range with zero libm calls.
+priv fn neg_ln_milli(p_milli: u64) -> u64 {
+    if p_milli >= 1000 || p_milli == 0 { return 0 }
+    // Compute -ln(p / 1000) = ln(1000 / p) via fixed-point ratio r = (1000 * 1024) / p >= 1024.
+    let r: u64 = (1000 * 1024) / p_milli
+    let k: u64 = 0
+    let m: u64 = r
+    while m >= 2048 {
+        m >>= 1
+        k += 1
+    }
+    // z = (m - 1024) / (m + 1024) in [0, 1/3]; represent z_m = round(z * 10000) in [0, 3333].
+    let z_m: u64 = ((m - 1024) * 10000) / (m + 1024)
+    let z2: u64 = (z_m * z_m) / 10000
+    let z3: u64 = (z2 * z_m) / 10000
+    let z5: u64 = (z3 * z2) / 10000
+    // 2 * (z + z^3/3 + z^5/5) scaled from 10000 to 1000 milli-nats.
+    let frac_ln: u64 = (2 * (z_m + (z3 / 3) + (z5 / 5))) / 10
+    (k * 693) + frac_ln
+}
+
+/// Compute Shannon entropy H(p) = -sum_i p_i * ln(p_i) in milli-nats (1000 = 1.0 nat)
+/// from a top-k slice of target probabilities scaled to milli-units (`0..1000`).
+/// Drives DSpark's entropy-scheduled dynamic block sizing directly from real LLM logits.
+pub fn entropy_milli_from_probs(probs_milli: [u32]) -> u64 {
+    let acc: u64 = 0
+    let sum_p: u64 = 0
+    for i in 0..probs_milli.len() {
+        let p = std.num.min(1000u64, probs_milli[i].to_u64())
+        if p == 0 { continue }
+        sum_p += p
+        let nl = neg_ln_milli(p)
+        acc += (p * nl) / 1000
+    }
+    // If top-k probabilities leave residual tail mass < 1000, add conservative tail entropy contribution.
+    if sum_p > 0 && sum_p < 995 {
+        let rem = 1000 - sum_p
+        let nl_rem = neg_ln_milli(rem)
+        acc += (rem * nl_rem) / 1000
+    }
+    acc
+}

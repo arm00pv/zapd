@@ -308,3 +308,32 @@ test "server: stateful HTTP router handles ingest, propose, commit, metrics, and
     assert ui.status_code == 200
     assert ui.body.contains("ZapD Sidecar")
 }
+
+test "controller: Shannon entropy approximation matches analytical bounds" {
+    // Certain distribution [1000] -> H = 0 milli-nats
+    let h_certain = zapd.controller.entropy_milli_from_probs([1000])
+    assert h_certain == 0
+
+    // Fair coin [500, 500] -> H = ln(2) ~= 693 milli-nats
+    let h_coin = zapd.controller.entropy_milli_from_probs([500, 500])
+    assert h_coin >= 680 && h_coin <= 710
+
+    // Uniform 4-way [250, 250, 250, 250] -> H = ln(4) ~= 1386 milli-nats
+    let h_four = zapd.controller.entropy_milli_from_probs([250, 250, 250, 250])
+    assert h_four >= 1360 && h_four <= 1410
+    assert h_four > h_coin
+}
+
+test "verify: property proof of Shannon entropy non-negativity and peak ordering" {
+    verify.property(seed: 2028, trials: 200) { mut t =>
+        let p0 = t.uint_span(1, 999)
+        let p1 = 1000 - p0
+        let h_bin = zapd.controller.entropy_milli_from_probs([p0.to_u32(), p1.to_u32()])
+        // Binary entropy must always lie in [0, 710] milli-nats (ln(2) ~= 693).
+        if h_bin > 710 { return false }
+        // Symmetric peak [500, 500] >= any skewed binary split (within rounding tolerance 8).
+        let h_peak = zapd.controller.entropy_milli_from_probs([500, 500])
+        if h_bin > h_peak + 8 { return false }
+        true
+    }
+}

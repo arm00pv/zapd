@@ -27,6 +27,8 @@ jobs:
           blood build zapd.cli.main -o dist/zapd
           ./dist/zapd bench
           blood build zapd --emit cdylib --emit-header dist/zapd.h -o dist/libzapd.so
+          python3 python/zapd_bridge.py
+          python3 python/test_zapd_v02.py
 
   blood-windows:
     name: Blood Native (Windows x86-64)
@@ -53,3 +55,4 @@ jobs:
           .\dist\zapd.exe bench
           blood build zapd --emit cdylib --emit-header dist\zapd.h -o dist\zapd.dll
           python python\zapd_bridge.py
+          python python\test_zapd_v02.py

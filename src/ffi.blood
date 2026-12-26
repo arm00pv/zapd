@@ -28,15 +28,18 @@ pub fn zapd_propose_block(
     let sam = zapd.sam.SuffixAutomaton.new()
     let trans = zapd.sam.OnlineTransitionGraph.new()
 
-    for i in 0..prompt_tokens.len() {
+    // Bound stateless SAM indexing window to the trailing 4096 prompt tokens for sub-ms latency on 128k contexts.
+    let p_start: u64 = if prompt_tokens.len() > 4096 { prompt_tokens.len() - 4096 } else { 0 }
+    for i in p_start..prompt_tokens.len() {
         let s: u8 = if i < prompt_strata.len() { prompt_strata[i] } else { 3 }
         sam.extend(prompt_tokens[i], s)
     }
-    for i in 0..recent_tokens.len() {
+    let r_start: u64 = if recent_tokens.len() > 1024 { recent_tokens.len() - 1024 } else { 0 }
+    for i in r_start..recent_tokens.len() {
         sam.extend(recent_tokens[i], 3)
     }
-    trans.observe_sequence(prompt_tokens)
-    trans.observe_sequence(recent_tokens)
+    trans.observe_sequence(prompt_tokens[p_start..])
+    trans.observe_sequence(recent_tokens[r_start..])
 
     let query: [u32] = if !recent_tokens.is_empty() { recent_tokens } else { prompt_tokens }
     let eff_max = std.num.min(max_len, out_draft.len())
@@ -202,15 +205,17 @@ pub fn zapd_propose_tree(
     }
     let sam = zapd.sam.SuffixAutomaton.new()
     let trans = zapd.sam.OnlineTransitionGraph.new()
-    for i in 0..prompt_tokens.len() {
+    let p_start: u64 = if prompt_tokens.len() > 4096 { prompt_tokens.len() - 4096 } else { 0 }
+    for i in p_start..prompt_tokens.len() {
         let s: u8 = if i < prompt_strata.len() { prompt_strata[i] } else { 3 }
         sam.extend(prompt_tokens[i], s)
     }
-    for i in 0..recent_tokens.len() {
+    let r_start: u64 = if recent_tokens.len() > 1024 { recent_tokens.len() - 1024 } else { 0 }
+    for i in r_start..recent_tokens.len() {
         sam.extend(recent_tokens[i], 3)
     }
-    trans.observe_sequence(prompt_tokens)
-    trans.observe_sequence(recent_tokens)
+    trans.observe_sequence(prompt_tokens[p_start..])
+    trans.observe_sequence(recent_tokens[r_start..])
 
     let query: [u32] = if !recent_tokens.is_empty() { recent_tokens } else { prompt_tokens }
     let cands: Vec<zapd.sam.CandidateSpan> = []
@@ -274,4 +279,11 @@ pub fn zapd_verify_tree(
         out_stats[3] = out.next_kv_len
     }
     out.emitted_count
+}
+
+/// Compute Shannon entropy in milli-nats (1000 = 1.0 nat) from top-k target probabilities (0..1000).
+/// Feeds directly into `zapd_controller_step` for real logit-driven DSpark scheduling.
+@export("zapd_entropy_milli")
+pub fn zapd_entropy_milli(probs_milli: [u32]) -> u64 {
+    zapd.controller.entropy_milli_from_probs(probs_milli)
 }

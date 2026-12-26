@@ -86,6 +86,12 @@ python python\ollama_live_bench.py --model lfm3-omni:latest
 
 # 7. Run full-stack Rust ctxir-proxy + Native Blood ZapD + Local Ollama SSE demo
 python python\ctxir_zapd_stack.py --model lfm3:latest
+
+# 8. Run zero-dependency Python v0.2 KV-cache rollback & lossless test suite
+python python\test_zapd_v02.py
+
+# 9. (Optional, requires torch + transformers) Live PyTorch/HuggingFace speculative decoding
+python python\zapd_hf_decoder.py --model Qwen/Qwen2.5-0.5B-Instruct --max-new-tokens 128
 ```
 
 ---
@@ -104,5 +110,9 @@ python python\ctxir_zapd_stack.py --model lfm3:latest
 | `src/main.blood` | Native CLI (`bench`, `serve`, `hash`, `version`) |
 | `src/zapd_tests.blood` | 12 unit & `pkg/verify` property tests (950 randomized trials) |
 | `python/zapd_bridge.py` | Zero-dependency Python `ctypes` bridge + Rust `ctxir-core` BLAKE3 parity check |
+| `python/zapd_engine_adapter.py` | Drop-in `ZapDSpecProposer` adapter for vLLM V1 / SGLang Spec V2 / custom serving loops |
+| `python/zapd_hf_decoder.py` | Universal PyTorch / HuggingFace lossless speculative decoder with exact KV-cache `.crop()` rollback |
+| `python/test_zapd_v02.py` | Zero-dependency Python test suite verifying KV-cache rollback, Shannon entropy, 10k windowing, and `DraftTree` |
 | `python/ollama_live_bench.py` | Live local Ollama benchmark streaming real completions through the Blood sidecar + DLL |
+| `python/ctxir_zapd_stack.py` | Full-stack live SSE integration (`ctxir-proxy` Rust + Blood `zapd serve` + Ollama) |
 | `scripts/setup-blood-windows.ps1` | Reproducible zero-UAC native Windows Blood + LLVM setup script |

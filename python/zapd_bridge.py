@@ -127,6 +127,9 @@ class ZapDNative:
         ]
         self._lib.zapd_verify_tree.restype = c_u64
 
+        self._lib.zapd_entropy_milli.argtypes = [c_u32_p, c_size]
+        self._lib.zapd_entropy_milli.restype = c_u64
+
         self._lib.blood_last_trap_code.argtypes = []
         self._lib.blood_last_trap_code.restype = ctypes.c_int32
 
@@ -193,6 +196,14 @@ class ZapDNative:
             next_kv_len=int(out_stats[3]),
             verified_tokens=[int(out_ver[i]) for i in range(emitted)],
         )
+
+    def entropy_milli(self, probs_milli: Sequence[int]) -> int:
+        if not probs_milli:
+            return 0
+        arr = (ctypes.c_uint32 * len(probs_milli))(*probs_milli)
+        val = int(self._lib.zapd_entropy_milli(arr, len(probs_milli)))
+        self._check_trap()
+        return val
 
     def controller_step(
         self,
@@ -310,6 +321,14 @@ class ZapDNative:
             next_kv_len=int(out_stats[3]),
             verified_tokens=[int(out_ver[i]) for i in range(emitted)],
         )
+
+    def entropy_milli(self, probs_milli: Sequence[int]) -> int:
+        if not probs_milli:
+            return 0
+        arr = (ctypes.c_uint32 * len(probs_milli))(*probs_milli)
+        val = int(self._lib.zapd_entropy_milli(arr, len(probs_milli)))
+        self._check_trap()
+        return val
 
 
 def run_demo_and_cross_check() -> None:
