@@ -1,0 +1,12 @@
+# Build outputs & Blood local caches
+dist/
+.blood/
+__pycache__/
+*.pyc
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.so
+*.dylib

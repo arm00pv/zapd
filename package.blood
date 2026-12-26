@@ -1,0 +1,15 @@
+Package {
+    name: "zapd"
+    version: "0.1.0"
+    entry: "zapd.cli.main"
+    ffi: Ffi { symbols: ["zapd_*"] }
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+    windows: Windows {
+        product: "ZapD"
+        description: "Universal Block-Parallel Speculative Decoder + ctxir Context IR"
+        company: "arm00pv"
+        copyright: "Apache-2.0"
+    }
+}

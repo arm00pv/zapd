@@ -1,0 +1,460 @@
+namespace zapd.sam
+
+// Stratum-Weighted Suffix Automaton (SAM) + Online Transition Graph (Bigram/Trigram)
+// + Canonical Structural Zapper.
+//
+// 100% universal, zero-training, tokenizer-agnostic (operates directly on target u32 token IDs).
+// Supports O(1) amortized online extension and O(L) parallel block retrieval with stratum weights
+// inherited from ctxir's 5 Cache Strata.
+
+/// One state in the linear-time Suffix Automaton.
+pub struct SamState {
+    pub len: u64
+    /// Suffix link state index (`0` = root, `std.u64.MAX` = none for root).
+    pub link: u64
+    /// Latest token index where this state occurred in `tokens`.
+    pub endpos: u64
+    /// Previous occurrence index before `endpos` (`std.u64.MAX` if only seen once),
+    /// ensuring online self-extension never hides the prior continuation in the buffer.
+    pub prev_endpos: u64
+    /// Stratum rank (0..4) of the latest occurrence for ZapD priority weighting.
+    pub stratum_rank: u8
+    /// Frequency count (capped) of transitions reaching this equivalence class.
+    pub hit_count: u32
+    /// Outgoing transitions: token_id -> next state index.
+    pub next: Map<u32, u64>
+}
+
+/// Stratum-weighted Suffix Automaton over a stream of `u32` token IDs.
+pub struct SuffixAutomaton {
+    pub states: Vec<SamState>
+    pub tokens: Vec<u32>
+    pub token_strata: Vec<u8>
+    pub last: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum DraftSource {
+    HotSam
+    WarmSam
+    OnlineTransition
+    StructuralZap
+}
+
+@derive(Eq, Show)
+pub struct CandidateSpan {
+    pub tokens: Vec<u32>
+    /// Confidence score in milli-units (0..1000).
+    pub confidence_milli: u32
+    /// Length of the matched context suffix that triggered this span.
+    pub match_len: u64
+    pub source: DraftSource
+}
+
+pub fn SuffixAutomaton.new() -> SuffixAutomaton {
+    let root = SamState {
+        len: 0
+        link: std.u64.MAX
+        endpos: 0
+        prev_endpos: std.u64.MAX
+        stratum_rank: 0
+        hit_count: 0
+        next: Map.new()
+    }
+    let states: Vec<SamState> = []
+    states.push(move root)
+    SuffixAutomaton {
+        states
+        tokens: []
+        token_strata: []
+        last: 0
+    }
+}
+
+/// Extend the Suffix Automaton by one token with its ctxir stratum rank (0..4).
+/// Amortized O(1) per token.
+pub fn SuffixAutomaton.extend(mut sam: SuffixAutomaton, tok: u32, stratum_rank: u8) {
+    let pos = sam.tokens.len()
+    sam.tokens.push(tok)
+    sam.token_strata.push(stratum_rank)
+
+    let cur = sam.states.len()
+    let prev_len = sam.states[sam.last].len
+    sam.states.push(SamState {
+        len: prev_len + 1
+        link: 0
+        endpos: pos
+        prev_endpos: std.u64.MAX
+        stratum_rank
+        hit_count: 1
+        next: Map.new()
+    })
+
+    let p = sam.last
+    while p != std.u64.MAX && !sam.states[p].next.contains(tok) {
+        sam.states[p].next.insert(tok, cur)
+        p = sam.states[p].link
+    }
+
+    if p == std.u64.MAX {
+        sam.states[cur].link = 0
+    } else {
+        let q = sam.states[p].next.lookup(tok) ?? 0
+        if sam.states[p].len + 1 == sam.states[q].len {
+            sam.states[cur].link = q
+            if sam.states[q].endpos < pos {
+                sam.states[q].prev_endpos = sam.states[q].endpos
+                sam.states[q].endpos = pos
+            }
+            sam.states[q].stratum_rank = stratum_rank
+            if sam.states[q].hit_count < 1000000 {
+                sam.states[q].hit_count += 1
+            }
+        } else {
+            let clone_idx = sam.states.len()
+            let cloned_next = sam.states[q].next.clone()
+            let cloned_link = sam.states[q].link
+            let cloned_hits = sam.states[q].hit_count
+            let cloned_prev_end = sam.states[q].endpos
+            sam.states.push(SamState {
+                len: sam.states[p].len + 1
+                link: cloned_link
+                endpos: pos
+                prev_endpos: cloned_prev_end
+                stratum_rank
+                hit_count: cloned_hits + 1
+                next: cloned_next
+            })
+            while p != std.u64.MAX && (sam.states[p].next.lookup(tok) ?? std.u64.MAX) == q {
+                sam.states[p].next.insert(tok, clone_idx)
+                p = sam.states[p].link
+            }
+            sam.states[q].link = clone_idx
+            sam.states[cur].link = clone_idx
+        }
+    }
+    sam.last = cur
+}
+
+/// Batch-extend the SAM with a token slice tagged with one ctxir stratum rank.
+pub fn SuffixAutomaton.extend_slice(mut sam: SuffixAutomaton, toks: [u32], stratum_rank: u8) {
+    for i in 0..toks.len() {
+        sam.extend(toks[i], stratum_rank)
+    }
+}
+
+/// Query the SAM for the longest matching suffix of `context` and extract up to `max_len`
+/// continuation tokens in one O(context_window + max_len) pass.
+pub fn SuffixAutomaton.propose(
+    sam: SuffixAutomaton,
+    context: [u32],
+    max_len: u64,
+    source: DraftSource,
+) -> Option<CandidateSpan> {
+    if sam.tokens.is_empty() || context.is_empty() || max_len == 0 {
+        return .None
+    }
+
+    // Walk at most the trailing 128 context tokens through the SAM to find the longest suffix match.
+    let window: u64 = 128
+    let start: u64 = if context.len() > window { context.len() - window } else { 0 }
+
+    let state: u64 = 0
+    let match_len: u64 = 0
+    for i in start..context.len() {
+        let tok = context[i]
+        while state != 0 && !sam.states[state].next.contains(tok) {
+            state = sam.states[state].link
+            if state == std.u64.MAX {
+                state = 0
+                match_len = 0
+                break
+            }
+            match_len = sam.states[state].len
+        }
+        if sam.states[state].next.get_view(tok) is .Some(next_st) {
+            state = next_st.to_owned()
+            match_len += 1
+        } else {
+            state = 0
+            match_len = 0
+        }
+    }
+
+    if match_len == 0 {
+        return .None
+    }
+
+    // Walk up suffix links starting from the longest matched state to find the deepest
+    // historical occurrence that has continuation tokens after it (skipping the live tail).
+    let cur_st = state
+    let cur_match = match_len
+    let steps: u64 = 0
+    while cur_st != 0 && cur_st != std.u64.MAX && steps < 16 {
+        let ep = sam.states[cur_st].endpos
+        if ep + 1 < sam.tokens.len() {
+            return build_span(sam, cur_st, ep + 1, cur_match, max_len, source)
+        }
+        let pep = sam.states[cur_st].prev_endpos
+        if pep != std.u64.MAX && pep + 1 < sam.tokens.len() {
+            return build_span(sam, cur_st, pep + 1, cur_match, max_len, source)
+        }
+        cur_st = sam.states[cur_st].link
+        if cur_st != 0 && cur_st != std.u64.MAX {
+            cur_match = sam.states[cur_st].len
+        }
+        steps += 1
+    }
+    .None
+}
+
+priv fn build_span(
+    sam: SuffixAutomaton,
+    state: u64,
+    start_idx: u64,
+    match_len: u64,
+    max_len: u64,
+    source: DraftSource,
+) -> Option<CandidateSpan> {
+    let take = std.num.min(max_len, sam.tokens.len() - start_idx)
+    if take == 0 {
+        return .None
+    }
+    let out: Vec<u32> = Vec.with_capacity(take)
+    for k in 0..take {
+        out.push(sam.tokens[start_idx + k])
+    }
+
+    // Confidence grows sharply with suffix match length, scaled by ctxir stratum priority.
+    // match_len 1 -> ~420, 2 -> ~640, 3 -> ~780, 4+ -> 860..980.
+    let base_conf: u32 = match match_len {
+        1 => 420
+        2 => 640
+        3 => 780
+        4 => 860
+        5 => 910
+        _ => 950
+    }
+    let stratum = zapd.ir.stratum_from_rank(sam.states[state].stratum_rank)
+    let weight = stratum.draft_weight_milli()
+    let weighted = (base_conf.to_u64() * weight.to_u64()) / 1200
+    let hit_bonus: u64 = if sam.states[state].hit_count >= 3 { 40 } else { 0 }
+    let capped = std.num.min(990u64, weighted + hit_bonus).to_u32()
+
+    .Some(CandidateSpan {
+        tokens: out
+        confidence_milli: capped
+        match_len
+        source
+    })
+}
+
+/// Online Bigram + Trigram transition model learned dynamically from verified target tokens.
+/// Serves two roles:
+/// 1. Semi-autoregressive transition scorer (DSpark/DFlash2 style) to score candidate paths.
+/// 2. Training-free fallback drafter when SAM has no exact match.
+@derive(Copy)
+pub struct TransitionEntry {
+    pub next_tok: u32
+    pub count: u32
+}
+
+pub struct OnlineTransitionGraph {
+    /// Bigram key = prev_tok -> Vec<TransitionEntry> (top-4 tracked per key)
+    pub bigrams: Map<u32, Vec<TransitionEntry>>
+    /// Trigram key = ((t0 as u64) << 32) | (t1 as u64) -> Vec<TransitionEntry>
+    pub trigrams: Map<u64, Vec<TransitionEntry>>
+    pub total_observations: u64
+}
+
+pub fn OnlineTransitionGraph.new() -> OnlineTransitionGraph {
+    OnlineTransitionGraph {
+        bigrams: Map.new()
+        trigrams: Map.new()
+        total_observations: 0
+    }
+}
+
+priv fn bump_entries(mut entries: Vec<TransitionEntry>, next_tok: u32) {
+    for i in 0..entries.len() {
+        if entries[i].next_tok == next_tok {
+            if entries[i].count < 1000000 {
+                entries[i].count += 1
+            }
+            return
+        }
+    }
+    if entries.len() < 6 {
+        entries.push(TransitionEntry { next_tok, count: 1 })
+    } else {
+        // Evict lowest-count entry to keep memory strictly O(1) per context key.
+        let min_idx: u64 = 0
+        for i in 1..entries.len() {
+            if entries[i].count < entries[min_idx].count {
+                min_idx = i
+            }
+        }
+        if entries[min_idx].count <= 1 {
+            entries[min_idx] = TransitionEntry { next_tok, count: 1 }
+        }
+    }
+}
+
+/// Observe a verified token sequence and update online bigram & trigram transitions.
+pub fn OnlineTransitionGraph.observe_sequence(mut g: OnlineTransitionGraph, toks: [u32]) {
+    if toks.len() < 2 { return }
+    for i in 1..toks.len() {
+        let prev = toks[i - 1]
+        let cur = toks[i]
+        let list = g.bigrams.lookup(prev) ?? []
+        bump_entries(mut list, cur)
+        g.bigrams.insert(prev, move list)
+        g.total_observations += 1
+
+        if i >= 2 {
+            let tkey: u64 = (toks[i - 2].to_u64() << 32) | prev.to_u64()
+            let tlist = g.trigrams.lookup(tkey) ?? []
+            bump_entries(mut tlist, cur)
+            g.trigrams.insert(tkey, move tlist)
+        }
+    }
+}
+
+/// Score the conditional transition likelihood (0..1000 milli-probability) of `next_tok`
+/// given `(prev2, prev1)` using trigram backoff to bigram.
+pub fn OnlineTransitionGraph.score_transition_milli(
+    g: OnlineTransitionGraph,
+    prev2: Option<u32>,
+    prev1: u32,
+    next_tok: u32,
+) -> u32 {
+    if prev2 is .Some(p2) {
+        let tkey: u64 = (p2.to_u64() << 32) | prev1.to_u64()
+        if g.trigrams.get_view(tkey) is .Some(tlist) {
+            let total: u64 = 0
+            let hits: u64 = 0
+            for i in 0..tlist.len() {
+                total += tlist[i].count.to_u64()
+                if tlist[i].next_tok == next_tok {
+                    hits = tlist[i].count.to_u64()
+                }
+            }
+            if total > 0 && hits > 0 {
+                return ((hits * 1000) / total).to_u32()
+            }
+        }
+    }
+    if g.bigrams.get_view(prev1) is .Some(blist) {
+        let total: u64 = 0
+        let hits: u64 = 0
+        for i in 0..blist.len() {
+            total += blist[i].count.to_u64()
+            if blist[i].next_tok == next_tok {
+                hits = blist[i].count.to_u64()
+            }
+        }
+        if total > 0 && hits > 0 {
+            return ((hits * 850) / total).to_u32()
+        }
+    }
+    // Neutral prior for unseen transitions so novel SAM copies aren't killed.
+    250
+}
+
+/// Roll out a short semi-autoregressive continuation from the Online Transition Graph.
+pub fn OnlineTransitionGraph.propose(
+    g: OnlineTransitionGraph,
+    context: [u32],
+    max_len: u64,
+) -> Option<CandidateSpan> {
+    if context.is_empty() || max_len == 0 {
+        return .None
+    }
+    let out: Vec<u32> = []
+    let p1 = context[context.len() - 1]
+    let p2: Option<u32> = if context.len() >= 2 { .Some(context[context.len() - 2]) } else { .None }
+    let min_prob: u32 = 1000
+
+    for _step in 0..max_len {
+        let picked: Option<(u32, u32)> = best_next(g, p2, p1)
+        let .Some(pair) = picked else { break }
+        if pair.1 < 450 { break }
+        out.push(pair.0)
+        if pair.1 < min_prob { min_prob = pair.1 }
+        p2 = .Some(p1)
+        p1 = pair.0
+    }
+
+    if out.is_empty() {
+        return .None
+    }
+    .Some(CandidateSpan {
+        tokens: out
+        confidence_milli: std.num.min(760u32, min_prob)
+        match_len: 2
+        source: .OnlineTransition
+    })
+}
+
+priv fn best_next(g: OnlineTransitionGraph, p2: Option<u32>, p1: u32) -> Option<(u32, u32)> {
+    if p2 is .Some(a) {
+        let tkey: u64 = (a.to_u64() << 32) | p1.to_u64()
+        if g.trigrams.get_view(tkey) is .Some(tlist) {
+            if top_entry(tlist.view_of()) is .Some(best) {
+                return .Some(best)
+            }
+        }
+    }
+    if g.bigrams.get_view(p1) is .Some(blist) {
+        return top_entry(blist.view_of())
+    }
+    .None
+}
+
+priv fn top_entry(list: [TransitionEntry]) -> Option<(u32, u32)> {
+    if list.is_empty() { return .None }
+    let total: u64 = 0
+    let best_i: u64 = 0
+    for i in 0..list.len() {
+        total += list[i].count.to_u64()
+        if list[i].count > list[best_i].count {
+            best_i = i
+        }
+    }
+    if total == 0 { return .None }
+    let prob = ((list[best_i].count.to_u64() * 1000) / total).to_u32()
+    .Some((list[best_i].next_tok, prob))
+}
+
+/// Deterministic byte/word tokenizer helper for standalone Blood benchmarking & structural zapping.
+/// In live LLM deployments, target models supply their own exact BPE/SentencePiece token IDs.
+pub fn fast_utf8_tokens(text: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(text.len() / 3 + 1)
+    let bytes = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let start = i
+        let b = bytes[i]
+        if is_ident_byte(b) {
+            i += 1
+            while i < bytes.len() && is_ident_byte(bytes[i]) && (i - start) < 12 {
+                i += 1
+            }
+        } else if b == ' ' || b == '\t' {
+            i += 1
+            while i < bytes.len() && (bytes[i] == ' ' || bytes[i] == '\t') && (i - start) < 4 {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+        // Hash token slice into deterministic 31-bit token ID (matching universal ID space).
+        let h = std.hash.fnv1a32(bytes.view_of()[start..i])
+        out.push(h & 0x7fff_ffff)
+    }
+    out
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}

@@ -1,0 +1,692 @@
+namespace zapd.ir
+
+// Blood-native implementation of the ctxir 5-Strata Context Intermediate Representation.
+// Matches ctxir-core's canonical JSON serialization and BLAKE3 cumulative prefix-hash chain
+// ("ctxir:prefix:v1") byte-for-byte while adding stratum draft priority weights for ZapD.
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Stratum {
+    PinnedPrefix
+    ToolSet
+    MemorySlice
+    Turn
+    Ephemeral
+}
+
+pub fn Stratum.rank(s: Stratum) -> u8 {
+    match s {
+        .PinnedPrefix => 0
+        .ToolSet => 1
+        .MemorySlice => 2
+        .Turn => 3
+        .Ephemeral => 4
+    }
+}
+
+pub fn Stratum.as_str(s: Stratum) -> str {
+    match s {
+        .PinnedPrefix => "pinned_prefix"
+        .ToolSet => "tool_set"
+        .MemorySlice => "memory_slice"
+        .Turn => "turn"
+        .Ephemeral => "ephemeral"
+    }
+}
+
+/// Relative drafting priority weight (milli-units, 1000 = 1.0x) for ZapD's Suffix Automaton.
+/// Active retrieved memory slices, tool schemas, and recent turns yield much higher
+/// copy/structural acceptance than stale system boilerplate or volatile timestamps.
+pub fn Stratum.draft_weight_milli(s: Stratum) -> u32 {
+    match s {
+        .PinnedPrefix => 900
+        .ToolSet => 1350
+        .MemorySlice => 1500
+        .Turn => 1400
+        .Ephemeral => 700
+    }
+}
+
+pub fn stratum_from_rank(rank: u8) -> Stratum {
+    match rank {
+        0 => .PinnedPrefix
+        1 => .ToolSet
+        2 => .MemorySlice
+        3 => .Turn
+        _ => .Ephemeral
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Role {
+    System
+    User
+    Assistant
+    Tool
+}
+
+pub fn Role.as_str(r: Role) -> str {
+    match r {
+        .System => "system"
+        .User => "user"
+        .Assistant => "assistant"
+        .Tool => "tool"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MemoryOrdering {
+    PreserveOrder
+    SortById
+}
+
+@derive(Eq, Show)
+pub struct ToolDef {
+    pub name: str
+    pub description: str
+    /// Canonical JSON object string describing the MCP/tool input schema.
+    pub input_schema_json: str
+}
+
+@derive(Eq, Show)
+pub struct Provenance {
+    pub source_id: str
+    pub version: Option<str> = .None
+    pub ttl_secs: Option<u64> = .None
+    pub scope: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub enum BlockPayload {
+    Text { text: str }
+    Tools { tools: Vec<ToolDef> }
+    Memory { content: str, provenance: Option<Provenance> }
+    Message { role: Role, content: str, tool_call_id: Option<str>, name: Option<str> }
+}
+
+@derive(Eq, Show)
+pub struct ContextBlock {
+    pub id: str
+    pub stratum: Stratum
+    pub payload: BlockPayload
+    pub cache_breakpoint: bool
+}
+
+@derive(Eq, Show)
+pub struct ContextFrame {
+    pub blocks: Vec<ContextBlock>
+    pub memory_ordering: MemoryOrdering = .PreserveOrder
+}
+
+@derive(Eq, Show)
+pub struct PrefixEntry {
+    pub index: u64
+    pub block_id: str
+    pub stratum: Stratum
+    pub content_hash: str
+    pub prefix_hash: str
+    pub byte_len: u64
+    pub cumulative_bytes: u64
+    pub estimated_tokens: u64
+    pub cumulative_tokens: u64
+    pub cache_breakpoint: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum DivergenceReason {
+    BlockContentChanged
+    BlockOrderOrIdChanged
+    StratumChanged
+    RightEndedEarly
+    RightAppended
+}
+
+@derive(Eq, Show)
+pub struct Divergence {
+    pub index: u64
+    pub reason: DivergenceReason
+    pub left_block_id: Option<str>
+    pub right_block_id: Option<str>
+    pub left_stratum: Option<Stratum>
+    pub right_stratum: Option<Stratum>
+}
+
+@derive(Show)
+pub struct PrefixMatch {
+    pub matched_blocks: u64
+    pub total_left_blocks: u64
+    pub total_right_blocks: u64
+    pub matched_bytes: u64
+    pub total_right_bytes: u64
+    pub matched_tokens: u64
+    pub total_right_tokens: u64
+    pub prefix_hit_ratio: f64
+    pub last_matched_prefix_hash: Option<str>
+    pub first_divergence: Option<Divergence>
+}
+
+@derive(Eq, Show)
+pub enum IrError {
+    EmptyBlockId
+    EmptyToolName
+    DuplicateBlockId { id: str }
+    DuplicateToolName { name: str }
+    InvalidJson { msg: str }
+}
+
+/// Normalize CRLF and bare CR to LF so cross-platform prompts never bust KV caches.
+pub fn normalize_text(input: str) -> str {
+    if !input.contains("\r") {
+        return input.clone()
+    }
+    let step1 = input.replace("\r\n", "\n")
+    step1.replace("\r", "\n")
+}
+
+/// Fast deterministic token count heuristic (~4 UTF-8 bytes per token, matching ctxir-core).
+pub fn estimate_tokens(byte_len: u64) -> u64 {
+    if byte_len == 0 {
+        0
+    } else {
+        (byte_len + 3) / 4
+    }
+}
+
+/// Encode 32 BLAKE3 bytes as lowercase 64-char hex string.
+pub fn hex_encode_32(digest: [u8; 32]) -> str {
+    let hex_chars: [u8; 16] = b"0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let byte_val = digest[i]
+        let hi = (byte_val >> 4).to_u64()
+        let lo = (byte_val & 0x0f).to_u64()
+        out.push_byte(hex_chars[hi])
+        out.push_byte(hex_chars[lo])
+    }
+    out.to_str() ?? ""
+}
+
+/// Compute lowercase hex BLAKE3 digest of arbitrary bytes.
+pub fn blake3_hex(bytes: [u8]) -> str {
+    hex_encode_32(std.hash.blake3(bytes))
+}
+
+/// Append a JSON-escaped string (with quotes) into a Bytes buffer, matching serde_json.
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    let encoded = std.json.encode(s)
+    out.push_str(encoded)
+}
+
+/// Append an optional JSON string (or `null`) into a Bytes buffer.
+priv fn push_opt_json_str(mut out: std.bytes.Bytes, opt: Option<str>) {
+    match opt {
+        .Some(v) => push_json_str(mut out, v)
+        .None => out.push_str("null")
+    }
+}
+
+/// Recursively canonicalize any JSON text by sorting all object keys lexicographically
+/// and normalizing string line endings to `\n`, matching ctxir-core's `to_canonical_json_string`.
+pub fn canonicalize_json(raw_json: str) -> str fails { IrError } {
+    let cur = std.json.Cursor.new(raw_json)
+    let out = std.bytes.Bytes.with_capacity(raw_json.len())
+    write_canonical_cursor(cur, mut out) catch {
+        std.json.Bad { .. } => fail .InvalidJson { msg: "malformed json" }
+        std.Malformed { .. } => fail .InvalidJson { msg: "non-utf8 key in json" }
+    }
+    out.to_str() catch { _ => fail .InvalidJson { msg: "non-utf8 json" } }
+}
+
+priv struct CanonicalField {
+    key: str
+    val_json: str
+}
+
+priv fn write_canonical_cursor(c: std.json.Cursor, mut out: std.bytes.Bytes) fails { std.json.Bad, std.Malformed } {
+    let kind = c.kind()?
+    match kind {
+        .Null => out.push_str("null")
+        .Bool => {
+            if c.as_bool()? { out.push_str("true") } else { out.push_str("false") }
+        }
+        .Number => {
+            let raw = c.raw()?
+            out.push_bytes(raw)
+        }
+        .Str => {
+            let s = c.as_str()?
+            let norm = normalize_text(s)
+            push_json_str(mut out, norm)
+        }
+        .Array => {
+            out.push_byte('[')
+            let iter = c
+            let first: bool = true
+            while iter.next_elem()? is .Some(elem) {
+                if !first { out.push_byte(',') }
+                first = false
+                write_canonical_cursor(elem, mut out)?
+            }
+            out.push_byte(']')
+        }
+        .Object => {
+            let iter = c
+            let fields: Vec<CanonicalField> = []
+            while iter.next_field()? is .Some(f) {
+                let key = std.text.from_utf8_slice(f.key_raw)?
+                let sub = std.bytes.Bytes.new()
+                write_canonical_cursor(f.value, mut sub)?
+                let val_json = sub.to_str() ?? "null"
+                fields.push(CanonicalField { key, val_json })
+            }
+            fields.sort_by { a, b => a.key.cmp(b.key) }
+            out.push_byte('{')
+            for i in 0..fields.len() {
+                if i > 0 { out.push_byte(',') }
+                push_json_str(mut out, fields[i].key)
+                out.push_byte(':')
+                out.push_str(fields[i].val_json)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+pub fn ToolDef.new(name: str, description: str, input_schema_json: str) -> ToolDef fails { IrError } {
+    if name.trim().is_empty() {
+        fail .EmptyToolName
+    }
+    let canon_schema = canonicalize_json(input_schema_json)?
+    ToolDef {
+        name: name.clone()
+        description: normalize_text(description)
+        input_schema_json: canon_schema
+    }
+}
+
+/// Emit canonical JSON for a ToolDef with sorted keys: description, input_schema, name.
+priv fn push_tool_canonical(tool: ToolDef, mut out: std.bytes.Bytes) {
+    out.push_str("{\"description\":")
+    push_json_str(mut out, normalize_text(tool.description))
+    out.push_str(",\"input_schema\":")
+    out.push_str(tool.input_schema_json)
+    out.push_str(",\"name\":")
+    push_json_str(mut out, tool.name)
+    out.push_byte('}')
+}
+
+/// Emit canonical JSON for a ContextBlock matching ctxir-core's `ContextBlock::canonical_json()` byte-for-byte.
+/// Envelope keys sorted alphabetically: "id", "payload", "stratum".
+pub fn ContextBlock.canonical_json(b: ContextBlock) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"id\":")
+    push_json_str(mut out, b.id)
+    out.push_str(",\"payload\":")
+    match b.payload {
+        .Text { text } => {
+            out.push_str("{\"kind\":\"text\",\"text\":")
+            push_json_str(mut out, normalize_text(text))
+            out.push_byte('}')
+        }
+        .Tools { tools } => {
+            // Tools are sorted by name at construction; sort a cloned list defensively.
+            let sorted = tools.clone()
+            sorted.sort_by { a, b_t => a.name.cmp(b_t.name) }
+            out.push_str("{\"kind\":\"tools\",\"tools\":[")
+            for i in 0..sorted.len() {
+                if i > 0 { out.push_byte(',') }
+                push_tool_canonical(sorted[i], mut out)
+            }
+            out.push_str("]}")
+        }
+        .Memory { content, provenance } => {
+            // Keys sorted alphabetically: "content", "kind", "provenance"
+            out.push_str("{\"content\":")
+            push_json_str(mut out, normalize_text(content))
+            out.push_str(",\"kind\":\"memory\",\"provenance\":")
+            match provenance {
+                .None => out.push_str("null")
+                .Some(p) => {
+                    // Keys sorted alphabetically: "scope", "source_id", "version"
+                    out.push_str("{\"scope\":")
+                    push_opt_json_str(mut out, p.scope)
+                    out.push_str(",\"source_id\":")
+                    push_json_str(mut out, p.source_id)
+                    out.push_str(",\"version\":")
+                    push_opt_json_str(mut out, p.version)
+                    out.push_byte('}')
+                }
+            }
+            out.push_byte('}')
+        }
+        .Message { role, content, tool_call_id, name } => {
+            // Keys sorted alphabetically: "content", "kind", "name", "role", "tool_call_id"
+            out.push_str("{\"content\":")
+            push_json_str(mut out, normalize_text(content))
+            out.push_str(",\"kind\":\"message\",\"name\":")
+            push_opt_json_str(mut out, name)
+            out.push_str(",\"role\":")
+            push_json_str(mut out, role.as_str())
+            out.push_str(",\"tool_call_id\":")
+            push_opt_json_str(mut out, tool_call_id)
+            out.push_byte('}')
+        }
+    }
+    out.push_str(",\"stratum\":")
+    push_json_str(mut out, b.stratum.as_str())
+    out.push_byte('}')
+    out.to_str() ?? ""
+}
+
+/// Extract plain draftable text from a ContextBlock for ZapD's Suffix Automaton.
+pub fn ContextBlock.draft_text(b: ContextBlock) -> str {
+    match b.payload {
+        .Text { text } => text.clone()
+        .Memory { content, .. } => content.clone()
+        .Message { content, .. } => content.clone()
+        .Tools { tools } => {
+            let out = std.bytes.Bytes.new()
+            for i in 0..tools.len() {
+                if i > 0 { out.push_byte('\n') }
+                push_tool_canonical(tools[i], mut out)
+            }
+            out.to_str() ?? ""
+        }
+    }
+}
+
+pub fn ContextBlock.pinned_prefix(id: str, text: str) -> ContextBlock fails { IrError } {
+    if id.trim().is_empty() { fail .EmptyBlockId }
+    ContextBlock {
+        id: id.clone()
+        stratum: .PinnedPrefix
+        payload: .Text { text: normalize_text(text) }
+        cache_breakpoint: true
+    }
+}
+
+pub fn ContextBlock.tool_set(id: str, move tools: Vec<ToolDef>) -> ContextBlock fails { IrError } {
+    if id.trim().is_empty() { fail .EmptyBlockId }
+    let seen: Set<str> = Set.new()
+    for i in 0..tools.len() {
+        let name = tools[i].name
+        if name.trim().is_empty() { fail .EmptyToolName }
+        if !seen.insert(name.clone()) {
+            fail .DuplicateToolName { name: name.clone() }
+        }
+    }
+    tools.sort_by { a, b => a.name.cmp(b.name) }
+    ContextBlock {
+        id: id.clone()
+        stratum: .ToolSet
+        payload: .Tools { tools }
+        cache_breakpoint: true
+    }
+}
+
+pub fn ContextBlock.memory_slice(id: str, content: str, move provenance: Option<Provenance>) -> ContextBlock fails { IrError } {
+    if id.trim().is_empty() { fail .EmptyBlockId }
+    ContextBlock {
+        id: id.clone()
+        stratum: .MemorySlice
+        payload: .Memory { content: normalize_text(content), provenance }
+        cache_breakpoint: false
+    }
+}
+
+pub fn ContextBlock.turn(
+    id: str,
+    role: Role,
+    content: str,
+    move tool_call_id: Option<str>,
+    move name: Option<str>,
+) -> ContextBlock fails { IrError } {
+    if id.trim().is_empty() { fail .EmptyBlockId }
+    ContextBlock {
+        id: id.clone()
+        stratum: .Turn
+        payload: .Message { role, content: normalize_text(content), tool_call_id, name }
+        cache_breakpoint: false
+    }
+}
+
+pub fn ContextBlock.ephemeral(id: str, text: str) -> ContextBlock fails { IrError } {
+    if id.trim().is_empty() { fail .EmptyBlockId }
+    ContextBlock {
+        id: id.clone()
+        stratum: .Ephemeral
+        payload: .Text { text: normalize_text(text) }
+        cache_breakpoint: false
+    }
+}
+
+pub fn ContextFrame.new() -> ContextFrame {
+    ContextFrame { blocks: [], memory_ordering: .PreserveOrder }
+}
+
+pub fn ContextFrame.with_memory_ordering(move f: ContextFrame, ordering: MemoryOrdering) -> ContextFrame {
+    ContextFrame { blocks: f.blocks, memory_ordering: ordering }
+}
+
+pub fn ContextFrame.push_block(mut f: ContextFrame, move block: ContextBlock) fails { IrError } {
+    for i in 0..f.blocks.len() {
+        if f.blocks[i].id == block.id {
+            fail .DuplicateBlockId { id: block.id }
+        }
+    }
+    f.blocks.push(move block)
+}
+
+pub fn ContextFrame.upsert_ephemeral(mut f: ContextFrame, id: str, text: str) fails { IrError } {
+    let block = ContextBlock.ephemeral(id, text)?
+    for i in 0..f.blocks.len() {
+        if f.blocks[i].id == id && f.blocks[i].stratum == .Ephemeral {
+            let _ = std.mem.replace(mut f.blocks[i], move block)
+            return
+        }
+    }
+    f.push_block(move block)?
+}
+
+pub fn ContextFrame.fork_through(f: ContextFrame, max_stratum: Stratum) -> ContextFrame {
+    let max_rank = max_stratum.rank()
+    let kept: Vec<ContextBlock> = []
+    for i in 0..f.blocks.len() {
+        if f.blocks[i].stratum.rank() <= max_rank {
+            kept.push(f.blocks[i].clone())
+        }
+    }
+    ContextFrame { blocks: kept, memory_ordering: f.memory_ordering }
+}
+
+/// Emit blocks strictly ordered by Cache Stratum:
+/// PinnedPrefix -> ToolSet -> MemorySlice -> Turn -> Ephemeral.
+pub fn ContextFrame.ordered_blocks(f: ContextFrame) -> Vec<ContextBlock> {
+    let out: Vec<ContextBlock> = Vec.with_capacity(f.blocks.len())
+    for stratum_rank in 0u8..5u8 {
+        let bucket: Vec<ContextBlock> = []
+        for i in 0..f.blocks.len() {
+            if f.blocks[i].stratum.rank() == stratum_rank {
+                bucket.push(f.blocks[i].clone())
+            }
+        }
+        if stratum_rank == 2 && f.memory_ordering == .SortById {
+            bucket.sort_by { a, b => a.id.cmp(b.id) }
+        }
+        for j in 0..bucket.len() {
+            out.push(bucket[j].clone())
+        }
+    }
+    out
+}
+
+/// Compute cumulative BLAKE3 prefix chain identically to ctxir-core's `compute_prefix_chain`:
+/// seed = blake3("ctxir:prefix:v1")
+/// running = blake3(running || (len as u64 LE) || canonical_json_bytes)
+pub fn compute_prefix_chain(blocks: [ContextBlock]) -> Vec<PrefixEntry> {
+    let entries: Vec<PrefixEntry> = Vec.with_capacity(blocks.len())
+    let running: [u8; 32] = std.hash.blake3(b"ctxir:prefix:v1")
+    let cumulative_bytes: u64 = 0
+
+    for i in 0..blocks.len() {
+        let canon = blocks[i].canonical_json()
+        let content_hash = blake3_hex(canon)
+        let byte_len = canon.len()
+
+        let len_buf = std.bytes.Bytes.with_capacity(8)
+        len_buf.push_u64_le(byte_len)
+
+        let hasher = std.hash.Blake3.new()
+        hasher.update(running)
+        hasher.update(len_buf)
+        hasher.update(canon)
+        running = hasher.finish()
+
+        cumulative_bytes += byte_len
+        entries.push(PrefixEntry {
+            index: i
+            block_id: blocks[i].id.clone()
+            stratum: blocks[i].stratum
+            content_hash
+            prefix_hash: hex_encode_32(running)
+            byte_len
+            cumulative_bytes
+            estimated_tokens: estimate_tokens(byte_len)
+            cumulative_tokens: estimate_tokens(cumulative_bytes)
+            cache_breakpoint: blocks[i].cache_breakpoint
+        })
+    }
+    entries
+}
+
+pub fn ContextFrame.prefix_chain(f: ContextFrame) -> Vec<PrefixEntry> {
+    let ordered = f.ordered_blocks()
+    compute_prefix_chain(ordered)
+}
+
+pub fn ContextFrame.root_prefix_hash(f: ContextFrame) -> str {
+    let chain = f.prefix_chain()
+    if chain.is_empty() {
+        blake3_hex(b"ctxir:prefix:v1")
+    } else {
+        chain[chain.len() - 1].prefix_hash.clone()
+    }
+}
+
+/// Stable prefix hash covering PinnedPrefix + ToolSet + MemorySlice (excluding Turn & Ephemeral).
+pub fn ContextFrame.stable_prefix_hash(f: ContextFrame) -> str {
+    let chain = f.prefix_chain()
+    let last_hash = blake3_hex(b"ctxir:prefix:v1")
+    for i in 0..chain.len() {
+        if chain[i].stratum.rank() <= 2 {
+            last_hash = chain[i].prefix_hash.clone()
+        }
+    }
+    last_hash
+}
+
+/// Compare two prefix chains to quantify exact KV-cache prefix reuse and pinpoint first divergence.
+pub fn compare_prefix_chains(left: [PrefixEntry], right: [PrefixEntry]) -> PrefixMatch {
+    let min_len = std.num.min(left.len(), right.len())
+    let matched_blocks: u64 = 0
+    while matched_blocks < min_len && left[matched_blocks].prefix_hash == right[matched_blocks].prefix_hash {
+        matched_blocks += 1
+    }
+
+    let matched_bytes: u64 = if matched_blocks > 0 { right[matched_blocks - 1].cumulative_bytes } else { 0 }
+    let matched_tokens: u64 = if matched_blocks > 0 { right[matched_blocks - 1].cumulative_tokens } else { 0 }
+    let last_hash: Option<str> = if matched_blocks > 0 { .Some(right[matched_blocks - 1].prefix_hash.clone()) } else { .None }
+
+    let total_right_bytes: u64 = if right.is_empty() { 0 } else { right[right.len() - 1].cumulative_bytes }
+    let total_right_tokens: u64 = if right.is_empty() { 0 } else { right[right.len() - 1].cumulative_tokens }
+
+    let ratio: f64 = if total_right_bytes == 0 {
+        if left.is_empty() { 1.0 } else { 0.0 }
+    } else {
+        matched_bytes.to_f64() / total_right_bytes.to_f64()
+    }
+
+    let div: Option<Divergence> = if matched_blocks < left.len() && matched_blocks < right.len() {
+        let l = left[matched_blocks]
+        let r = right[matched_blocks]
+        let reason: DivergenceReason = if l.stratum != r.stratum {
+            .StratumChanged
+        } else if l.block_id != r.block_id {
+            .BlockOrderOrIdChanged
+        } else {
+            .BlockContentChanged
+        }
+        .Some(Divergence {
+            index: matched_blocks
+            reason
+            left_block_id: .Some(l.block_id.clone())
+            right_block_id: .Some(r.block_id.clone())
+            left_stratum: .Some(l.stratum)
+            right_stratum: .Some(r.stratum)
+        })
+    } else if matched_blocks == left.len() && matched_blocks < right.len() {
+        let r = right[matched_blocks]
+        .Some(Divergence {
+            index: matched_blocks
+            reason: .RightAppended
+            left_block_id: .None
+            right_block_id: .Some(r.block_id.clone())
+            left_stratum: .None
+            right_stratum: .Some(r.stratum)
+        })
+    } else if matched_blocks == right.len() && matched_blocks < left.len() {
+        let l = left[matched_blocks]
+        .Some(Divergence {
+            index: matched_blocks
+            reason: .RightEndedEarly
+            left_block_id: .Some(l.block_id.clone())
+            right_block_id: .None
+            left_stratum: .Some(l.stratum)
+            right_stratum: .None
+        })
+    } else {
+        .None
+    }
+
+    PrefixMatch {
+        matched_blocks
+        total_left_blocks: left.len()
+        total_right_blocks: right.len()
+        matched_bytes
+        total_right_bytes
+        matched_tokens
+        total_right_tokens
+        prefix_hit_ratio: ratio
+        last_matched_prefix_hash: last_hash
+        first_divergence: div
+    }
+}
+
+/// Deterministic BLAKE3 Rendezvous (HRW) replica ranking matching ctxir-core's `rank_replicas_hrw`.
+priv struct RankedReplica {
+    digest_hex: str
+    url: str
+}
+
+pub fn rank_replicas_hrw(affinity_key: str, replicas: [str]) -> Vec<str> {
+    let scored: Vec<RankedReplica> = Vec.with_capacity(replicas.len())
+    for i in 0..replicas.len() {
+        let h = std.hash.Blake3.new()
+        h.update(b"ctxir:hrw:v1:")
+        h.update(affinity_key)
+        h.update(b"|")
+        h.update(replicas[i])
+        scored.push(RankedReplica {
+            digest_hex: hex_encode_32(h.finish())
+            url: replicas[i].clone()
+        })
+    }
+    scored.sort_by { a, b =>
+        let c = b.digest_hex.cmp(a.digest_hex)
+        if c == .Equal { a.url.cmp(b.url) } else { c }
+    }
+    let out: Vec<str> = Vec.with_capacity(scored.len())
+    for i in 0..scored.len() {
+        out.push(scored[i].url.clone())
+    }
+    out
+}

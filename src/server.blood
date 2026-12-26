@@ -1,0 +1,514 @@
+namespace zapd.server
+
+// Zero-dependency native Blood HTTP/1.1 sidecar server over `std.sys.Net`.
+// Holds a persistent stateful ZapEngine in memory (preserving Warm Session SAM,
+// Online Transition Graph, and Prefix-Hash-Keyed SAM Shards across requests).
+//
+// Endpoints:
+//   GET  /health               -> JSON health status
+//   GET  /metrics              -> Live JSON telemetry
+//   GET  /metrics/prometheus   -> Prometheus text exposition format
+//   GET  /ui                   -> Built-in dark glassmorphic live dashboard
+//   POST /zap/ingest           -> Ingest ctxir block(s) or pre-tokenized prompt tokens
+//   POST /zap/propose          -> Propose dynamic flat block + optional DraftTree
+//   POST /zap/commit           -> Lossless greedy verification + KV rollback + controller step
+//   POST /zap/reset            -> Reset Hot SAM while keeping Warm SAM & Prefix SAM Cache
+
+pub struct HttpResponse {
+    pub status_code: u16
+    pub status_text: str
+    pub content_type: str
+    pub body: str
+}
+
+priv fn ok_json(body: str) -> HttpResponse {
+    HttpResponse { status_code: 200, status_text: "OK", content_type: "application/json", body: body.clone() }
+}
+
+priv fn ok_text(content_type: str, body: str) -> HttpResponse {
+    HttpResponse { status_code: 200, status_text: "OK", content_type: content_type.clone(), body: body.clone() }
+}
+
+priv fn err_json(code: u16, status_text: str, msg: str) -> HttpResponse {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"error\":")
+    zapd.ir.push_json_str(mut out, msg)
+    out.push_byte('}')
+    HttpResponse { status_code: code, status_text: status_text.clone(), content_type: "application/json", body: out.to_str() ?? "{\"error\":\"bad request\"}" }
+}
+
+priv fn push_u32_array(mut out: std.bytes.Bytes, xs: [u32]) {
+    out.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_u64(xs[i].to_u64())
+    }
+    out.push_byte(']')
+}
+
+priv fn push_parent_array(mut out: std.bytes.Bytes, xs: [u64]) {
+    out.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 { out.push_byte(',') }
+        if xs[i] == std.u64.MAX {
+            out.push_str("-1")
+        } else {
+            out.push_u64(xs[i])
+        }
+    }
+    out.push_byte(']')
+}
+
+priv fn parse_u32_array(c: std.json.Cursor) -> Vec<u32> fails { std.json.Bad } {
+    let out: Vec<u32> = []
+    let iter = c
+    while iter.next_elem()? is .Some(elem) {
+        out.push(elem.as_u64()?.to_u32())
+    }
+    out
+}
+
+priv fn parse_u8_array(c: std.json.Cursor) -> Vec<u8> fails { std.json.Bad } {
+    let out: Vec<u8> = []
+    let iter = c
+    while iter.next_elem()? is .Some(elem) {
+        out.push(elem.as_u64()?.to_u8())
+    }
+    out
+}
+
+priv fn source_name(s: zapd.sam.DraftSource) -> str {
+    match s {
+        .HotSam => "hot_sam"
+        .WarmSam => "warm_sam"
+        .StructuralZap => "structural_zap"
+        .OnlineTransition => "online_transition"
+    }
+}
+
+priv fn hint_name(h: zapd.controller.EscalationHint) -> str {
+    match h {
+        .StayFast => "stay_fast"
+        .ContractBlock => "contract_block"
+        .EscalateModel => "escalate_model"
+    }
+}
+
+priv fn metrics_json(eng: zapd.engine.ZapEngine) -> str {
+    let m = eng.metrics()
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_str("{\"steps\":")
+    out.push_u64(m.steps)
+    out.push_str(",\"total_drafted\":")
+    out.push_u64(m.total_drafted)
+    out.push_str(",\"total_accepted\":")
+    out.push_u64(m.total_accepted)
+    out.push_str(",\"total_emitted\":")
+    out.push_u64(m.total_emitted)
+    out.push_str(",\"mean_tau_milli\":")
+    out.push_u64(m.mean_tau_milli)
+    out.push_str(",\"accept_rate_milli\":")
+    out.push_u64(m.accept_rate_milli)
+    out.push_str(",\"current_block_len\":")
+    out.push_u64(m.current_block_len)
+    out.push_str(",\"sam_cache_hits\":")
+    out.push_u64(m.sam_cache_hits)
+    out.push_str(",\"sam_cache_misses\":")
+    out.push_u64(m.sam_cache_misses)
+    out.push_str(",\"hot_sam_wins\":")
+    out.push_u64(m.hot_sam_wins)
+    out.push_str(",\"warm_sam_wins\":")
+    out.push_u64(m.warm_sam_wins)
+    out.push_str(",\"structural_wins\":")
+    out.push_u64(m.structural_wins)
+    out.push_str(",\"transition_wins\":")
+    out.push_u64(m.transition_wins)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+priv fn metrics_prometheus(eng: zapd.engine.ZapEngine) -> str {
+    let m = eng.metrics()
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("# HELP zapd_steps_total Total ZapD verification steps executed\n")
+    out.push_str("# TYPE zapd_steps_total counter\n")
+    out.push_str("zapd_steps_total ")
+    out.push_u64(m.steps)
+    out.push_str("\n# HELP zapd_tokens_emitted_total Total verified lossless tokens emitted\n")
+    out.push_str("# TYPE zapd_tokens_emitted_total counter\n")
+    out.push_str("zapd_tokens_emitted_total ")
+    out.push_u64(m.total_emitted)
+    out.push_str("\n# HELP zapd_tokens_accepted_total Total draft tokens accepted by target model\n")
+    out.push_str("# TYPE zapd_tokens_accepted_total counter\n")
+    out.push_str("zapd_tokens_accepted_total ")
+    out.push_u64(m.total_accepted)
+    out.push_str("\n# HELP zapd_mean_tau_milli Mean emitted tokens per verification pass (milli-tokens)\n")
+    out.push_str("# TYPE zapd_mean_tau_milli gauge\n")
+    out.push_str("zapd_mean_tau_milli ")
+    out.push_u64(m.mean_tau_milli)
+    out.push_str("\n# HELP zapd_current_block_len Dynamic scheduled draft block length L\n")
+    out.push_str("# TYPE zapd_current_block_len gauge\n")
+    out.push_str("zapd_current_block_len ")
+    out.push_u64(m.current_block_len)
+    out.push_str("\n# HELP zapd_sam_cache_hits_total ctxir prefix-hash SAM cache hits\n")
+    out.push_str("# TYPE zapd_sam_cache_hits_total counter\n")
+    out.push_str("zapd_sam_cache_hits_total ")
+    out.push_u64(m.sam_cache_hits)
+    out.push_str("\n# HELP zapd_channel_wins_total Draft channel selection wins by source\n")
+    out.push_str("# TYPE zapd_channel_wins_total counter\n")
+    out.push_str("zapd_channel_wins_total{source=\"hot_sam\"} ")
+    out.push_u64(m.hot_sam_wins)
+    out.push_str("\nzapd_channel_wins_total{source=\"structural_zap\"} ")
+    out.push_u64(m.structural_wins)
+    out.push_str("\nzapd_channel_wins_total{source=\"warm_sam\"} ")
+    out.push_u64(m.warm_sam_wins)
+    out.push_str("\nzapd_channel_wins_total{source=\"online_transition\"} ")
+    out.push_u64(m.transition_wins)
+    out.push_byte('\n')
+    out.to_str() ?? ""
+}
+
+priv fn dashboard_html() -> str {
+    r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ZapD — Block-Parallel Decoder + ctxir Live Telemetry</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; font-family: system-ui, -apple-system, sans-serif; background: radial-gradient(circle at top, #131b2e, #090d16 70%); color:#e6edf7; min-height:100vh; padding:28px; }
+  .wrap { max-width:960px; margin:0 auto; }
+  h1 { margin:0 0 6px; font-size:1.8rem; background:linear-gradient(90deg,#60a5fa,#a78bfa,#34d399); -webkit-background-clip:text; color:transparent; }
+  .sub { color:#94a3b8; margin-bottom:24px; font-size:.95rem; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(195px,1fr)); gap:14px; margin-bottom:20px; }
+  .card { background:rgba(30,41,59,.55); border:1px solid rgba(148,163,184,.18); border-radius:14px; padding:16px 18px; backdrop-filter:blur(10px); }
+  .lbl { font-size:.75rem; text-transform:uppercase; letter-spacing:.08em; color:#94a3b8; }
+  .val { font-size:1.75rem; font-weight:700; margin-top:6px; color:#f8fafc; }
+  .accent { color:#34d399; }
+  .bar-row { display:flex; align-items:center; gap:10px; margin:10px 0; font-size:.9rem; }
+  .bar-bg { flex:1; height:10px; background:rgba(148,163,184,.15); border-radius:999px; overflow:hidden; }
+  .bar-fg { height:100%; background:linear-gradient(90deg,#38bdf8,#818cf8); border-radius:999px; transition:width .3s; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>ZapD Sidecar</h1>
+  <div class="sub">Universal Block-Parallel Speculative Decoder + ctxir 5-Strata IR &middot; Native Blood v0.1.0</div>
+  <div class="grid">
+    <div class="card"><div class="lbl">Mean &tau; (tok/pass)</div><div class="val accent" id="tau">1.00x</div></div>
+    <div class="card"><div class="lbl">Accept Rate</div><div class="val" id="acc">0%</div></div>
+    <div class="card"><div class="lbl">Scheduled Block L</div><div class="val" id="blk">8</div></div>
+    <div class="card"><div class="lbl">Verified Tokens</div><div class="val" id="emit">0</div></div>
+    <div class="card"><div class="lbl">ctxir SAM Cache Hits</div><div class="val accent" id="hits">0</div></div>
+    <div class="card"><div class="lbl">Verify Steps</div><div class="val" id="steps">0</div></div>
+  </div>
+  <div class="card">
+    <div class="lbl" style="margin-bottom:12px;">Draft Channel Wins (DFlash2 + DSpark + SAM Fusion)</div>
+    <div class="bar-row"><span style="width:130px;">Hot SAM</span><div class="bar-bg"><div class="bar-fg" id="b_hot" style="width:0%"></div></div><span id="c_hot">0</span></div>
+    <div class="bar-row"><span style="width:130px;">Structural Zap</span><div class="bar-bg"><div class="bar-fg" id="b_str" style="width:0%"></div></div><span id="c_str">0</span></div>
+    <div class="bar-row"><span style="width:130px;">Warm SAM</span><div class="bar-bg"><div class="bar-fg" id="b_warm" style="width:0%"></div></div><span id="c_warm">0</span></div>
+    <div class="bar-row"><span style="width:130px;">Online Transition</span><div class="bar-bg"><div class="bar-fg" id="b_tr" style="width:0%"></div></div><span id="c_tr">0</span></div>
+  </div>
+</div>
+<script>
+async function tick(){
+  try {
+    const m = await (await fetch('/metrics')).json();
+    document.getElementById('tau').textContent = (m.mean_tau_milli / 1000).toFixed(2) + 'x';
+    document.getElementById('acc').textContent = (m.accept_rate_milli / 10).toFixed(1) + '%';
+    document.getElementById('blk').textContent = m.current_block_len;
+    document.getElementById('emit').textContent = m.total_emitted;
+    document.getElementById('hits').textContent = m.sam_cache_hits;
+    document.getElementById('steps').textContent = m.steps;
+    const tot = Math.max(1, m.hot_sam_wins + m.structural_wins + m.warm_sam_wins + m.transition_wins);
+    const set = (b,c,v) => { document.getElementById(b).style.width = ((v*100)/tot).toFixed(1)+'%'; document.getElementById(c).textContent = v; };
+    set('b_hot','c_hot',m.hot_sam_wins); set('b_str','c_str',m.structural_wins);
+    set('b_warm','c_warm',m.warm_sam_wins); set('b_tr','c_tr',m.transition_wins);
+  } catch(e) {}
+}
+tick(); setInterval(tick, 1000);
+</script>
+</body>
+</html>"#
+}
+
+/// Pure HTTP router dispatching a parsed `(method, path, body)` against a stateful `ZapEngine`.
+/// Separated from socket I/O so it can be unit-tested deterministically with zero network overhead!
+pub fn handle_request(mut eng: zapd.engine.ZapEngine, method: str, path: str, body: str) -> HttpResponse {
+    if method == "GET" && path == "/health" {
+        return ok_json("{\"status\":\"ok\",\"engine\":\"zapd-blood\",\"version\":\"0.1.0\"}")
+    }
+    if method == "GET" && path == "/metrics" {
+        return ok_json(metrics_json(eng))
+    }
+    if method == "GET" && path == "/metrics/prometheus" {
+        return ok_text("text/plain; version=0.0.4; charset=utf-8", metrics_prometheus(eng))
+    }
+    if method == "GET" && (path == "/ui" || path == "/") {
+        return ok_text("text/html; charset=utf-8", dashboard_html())
+    }
+    if method == "POST" && path == "/zap/reset" {
+        eng.reset_request()
+        return ok_json("{\"reset\":true}")
+    }
+    if method == "POST" && path == "/zap/ingest" {
+        return handle_ingest(mut eng, body)
+    }
+    if method == "POST" && path == "/zap/propose" {
+        return handle_propose(mut eng, body)
+    }
+    if method == "POST" && path == "/zap/commit" {
+        return handle_commit(mut eng, body)
+    }
+    err_json(404, "Not Found", "unknown endpoint")
+}
+
+priv fn handle_ingest(mut eng: zapd.engine.ZapEngine, body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let res = try {
+        // Mode 1: Raw token IDs + optional strata ranks
+        if cur.opt_field("tokens")? is .Some(tok_c) {
+            let toks = parse_u32_array(tok_c)?
+            let strata: Vec<u8> = if cur.opt_field("strata")? is .Some(st_c) {
+                parse_u8_array(st_c)?
+            } else {
+                []
+            }
+            let reset = cur.bool_or("reset", false)?
+            if reset { eng.reset_request() }
+            eng.ingest_tokens(toks, strata)
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"ingested_tokens\":")
+            out.push_u64(toks.len())
+            out.push_str(",\"sam_cache_hits\":")
+            out.push_u64(eng.sam_cache_hits)
+            out.push_byte('}')
+            return ok_json(out.to_str() ?? "{}")
+        }
+
+        // Mode 2: ctxir 5-Strata frame fields (`pinned_prefix`, `memory_slice`, `turn`, `ephemeral`)
+        let f = zapd.ir.ContextFrame.new().with_memory_ordering(.SortById)
+        if cur.opt_str("pinned_prefix")? is .Some(s) {
+            f.push_block(zapd.ir.ContextBlock.pinned_prefix("sys", s)?)?
+        }
+        if cur.opt_str("memory_slice")? is .Some(s) {
+            f.push_block(zapd.ir.ContextBlock.memory_slice("mem", s, .None)?)?
+        }
+        if cur.opt_str("turn")? is .Some(s) {
+            f.push_block(zapd.ir.ContextBlock.turn("t1", .User, s, .None, .None)?)?
+        }
+        if cur.opt_str("ephemeral")? is .Some(s) {
+            f.push_block(zapd.ir.ContextBlock.ephemeral("eph", s)?)?
+        }
+        let hash = eng.ingest_frame(f)
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"stable_prefix_hash\":")
+        zapd.ir.push_json_str(mut out, hash)
+        out.push_str(",\"sam_cache_hits\":")
+        out.push_u64(eng.sam_cache_hits)
+        out.push_str(",\"sam_cache_misses\":")
+        out.push_u64(eng.sam_cache_misses)
+        out.push_byte('}')
+        return ok_json(out.to_str() ?? "{}")
+    } catch {
+        std.json.Bad { .. } => err_json(400, "Bad Request", "invalid ingest json")
+        zapd.ir.IrError.EmptyBlockId
+        | zapd.ir.IrError.EmptyToolName
+        | zapd.ir.IrError.DuplicateBlockId { .. }
+        | zapd.ir.IrError.DuplicateToolName { .. }
+        | zapd.ir.IrError.InvalidJson { .. } => err_json(400, "Bad Request", "invalid ctxir block")
+    }
+    res
+}
+
+priv fn handle_propose(mut eng: zapd.engine.ZapEngine, body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let res = try {
+        let recent: Vec<u32> = if cur.opt_field("recent_tokens")? is .Some(rc) {
+            parse_u32_array(rc)?
+        } else {
+            []
+        }
+        let max_branches = cur.u64_or("max_branches", 0)?
+        let scheduled = eng.controller.current_block_len
+        let picked = eng.propose(recent)
+
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"scheduled_len\":")
+        out.push_u64(scheduled)
+        match picked {
+            .Some(sel) => {
+                out.push_str(",\"draft\":")
+                push_u32_array(mut out, sel.tokens)
+                out.push_str(",\"confidence_milli\":")
+                push_u32_array(mut out, sel.per_pos_confidence_milli)
+                out.push_str(",\"path_score_milli\":")
+                out.push_u64(sel.path_score_milli.to_u64())
+                out.push_str(",\"source\":")
+                zapd.ir.push_json_str(mut out, source_name(sel.source))
+            }
+            .None => {
+                out.push_str(",\"draft\":[],\"confidence_milli\":[],\"path_score_milli\":0,\"source\":\"none\"")
+            }
+        }
+        if max_branches > 0 {
+            let tree = eng.propose_tree(recent, max_branches, std.num.max(scheduled, 16u64))
+            out.push_str(",\"tree_tokens\":")
+            push_u32_array(mut out, tree.tokens)
+            out.push_str(",\"tree_parents\":")
+            push_parent_array(mut out, tree.parents)
+            out.push_str(",\"tree_branches\":")
+            out.push_u64(tree.branch_count)
+        }
+        out.push_byte('}')
+        return ok_json(out.to_str() ?? "{}")
+    } catch {
+        std.json.Bad { .. } => err_json(400, "Bad Request", "invalid propose json")
+    }
+    res
+}
+
+priv fn handle_commit(mut eng: zapd.engine.ZapEngine, body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let res = try {
+        let draft: Vec<u32> = if cur.opt_field("draft")? is .Some(dc) {
+            parse_u32_array(dc)?
+        } else {
+            []
+        }
+        let target: Vec<u32> = if cur.opt_field("target_next")? is .Some(tc) {
+            parse_u32_array(tc)?
+        } else {
+            []
+        }
+        let prev_kv = cur.u64_or("prev_kv_len", 0)?
+        let entropy = cur.u64_or("entropy_milli", 500)?
+
+        let outcome = eng.verify_and_commit(draft, target, prev_kv, entropy)
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"accepted\":")
+        out.push_u64(outcome.accepted_count)
+        out.push_str(",\"rollback_len\":")
+        out.push_u64(outcome.rollback_len)
+        out.push_str(",\"emitted\":")
+        out.push_u64(outcome.emitted_count)
+        out.push_str(",\"next_kv_len\":")
+        out.push_u64(outcome.next_kv_len)
+        out.push_str(",\"verified_tokens\":")
+        push_u32_array(mut out, outcome.verified_tokens)
+        out.push_str(",\"escalation_hint\":")
+        zapd.ir.push_json_str(mut out, hint_name(outcome.escalation_hint))
+        out.push_str(",\"next_block_len\":")
+        out.push_u64(eng.controller.current_block_len)
+        out.push_byte('}')
+        return ok_json(out.to_str() ?? "{}")
+    } catch {
+        std.json.Bad { .. } => err_json(400, "Bad Request", "invalid commit json")
+    }
+    res
+}
+
+priv fn parse_content_length(headers_str: str) -> u64 {
+    let lines = headers_str.lines()
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("Content-Length:") || line.starts_with("content-length:") {
+            let parts = line.split(":")
+            if parts.len() >= 2 {
+                let raw = parts[1].trim()
+                return std.num.parse_u64(raw) ?? 0
+            }
+        }
+    }
+    0
+}
+
+priv fn read_http_request(fd: std.os.Fd) -> Option<(str, str, str)> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let hdr_end: u64 = std.u64.MAX
+    let content_len: u64 = 0
+
+    for _iter in 0..256 {
+        let n = std.sys.Net.recv(fd, mut buf) catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if n == 0 { break }
+        let raw_str = buf.to_str() ?? ""
+        if hdr_end == std.u64.MAX {
+            if (try raw_str.find("\r\n\r\n")).ok() is .Some(pos) {
+                hdr_end = pos + 4
+                let hdr_slice: view str = raw_str[0..pos]
+                content_len = parse_content_length(hdr_slice.to_owned())
+            }
+        }
+        if hdr_end != std.u64.MAX && buf.len() >= hdr_end + content_len {
+            break
+        }
+        if buf.len() > 2_097_152 { break }
+    }
+
+    if hdr_end == std.u64.MAX { return .None }
+    let full = buf.to_str() ?? ""
+    let hdr_part: view str = full[0..(hdr_end - 4)]
+    let lines = hdr_part.to_owned().lines()
+    if lines.is_empty() { return .None }
+    let req_parts = lines[0].trim().split(" ")
+    if req_parts.len() < 2 { return .None }
+    let method = req_parts[0].clone()
+    let raw_path = req_parts[1].clone()
+    let path: str = if (try raw_path.find("?")).ok() is .Some(q) {
+        let p: view str = raw_path[0..q]
+        p.to_owned()
+    } else {
+        raw_path
+    }
+    let body_end = std.num.min(full.len(), hdr_end + content_len)
+    let body_view: view str = full[hdr_end..body_end]
+    .Some((method, path, body_view.to_owned()))
+}
+
+priv fn write_http_response(fd: std.os.Fd, resp: HttpResponse) needs { std.sys.Net, std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(resp.body.len() + 256)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(resp.status_code.to_u64())
+    out.push_byte(' ')
+    out.push_str(resp.status_text)
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(resp.content_type)
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(resp.body.len())
+    out.push_str("\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
+    out.push_str(resp.body)
+    std.sys.Net.send(fd, out) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("zapd: client closed connection during write")
+    }
+}
+
+/// Start the blocking native Blood HTTP/1.1 ZapD sidecar on `127.0.0.1:<port>`.
+pub fn serve_http(port: u16, batch_size: u64) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+
+    let cfg = zapd.controller.ZapConfig { min_block_len: 2, max_block_len: 32, batch_size }
+    let eng = zapd.engine.ZapEngine.new(cfg)
+
+    std.sys.Stdio.write_out("ZapD HTTP Sidecar (Blood Native) listening on http://127.0.0.1:${port}\n")?
+    std.sys.Stdio.write_out("  Dashboard : http://127.0.0.1:${port}/ui\n")?
+    std.sys.Stdio.write_out("  Metrics   : http://127.0.0.1:${port}/metrics/prometheus\n")?
+
+    loop (served: u64 = 0) {
+        let client_res = try std.sys.Net.accept(listener)
+        match move client_res {
+            .Ok(conn) => {
+                if read_http_request(conn) is .Some(req) {
+                    let resp = handle_request(mut eng, req.0, req.1, req.2)
+                    write_http_response(conn, resp)
+                }
+                std.sys.Net.close_quiet(move conn)
+                continue(served + 1)
+            }
+            .Err(_) => break
+        }
+    }
+}

@@ -1,0 +1,149 @@
+namespace zapd.cli
+
+// Native Windows/Cross-OS CLI for ZapD (`zapd.exe`).
+// Subcommands:
+//   zapd bench   - Run end-to-end ctxir 5-Strata + ZapD lossless block-parallel benchmark
+//   zapd hash    - Compute ctxir-compatible BLAKE3 canonical prefix hash for demo frame
+//   zapd version - Print build & engine info
+
+priv fn print_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+priv fn fmt_x100(val: u64) -> str {
+    let whole = val / 100
+    let frac = val % 100
+    if frac < 10 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+priv fn run_bench() needs { std.sys.Stdio } fails { std.sys.IoError, zapd.ir.IrError } {
+    print_line("ZapD v0.1.0 (Blood Native) -- Universal Block-Parallel Decoder + ctxir 5-Strata IR")?
+    print_line("==================================================================================")?
+
+    // Build a realistic multi-turn coding + MCP tool-call ContextFrame using ctxir's 5 Cache Strata.
+    let tool_read = zapd.ir.ToolDef.new(
+        "read_file",
+        "Read a source file from the workspace",
+        "{\"type\":\"object\",\"required\":[\"path\"],\"properties\":{\"path\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"}}}",
+    )?
+    let tool_edit = zapd.ir.ToolDef.new(
+        "edit_file",
+        "Apply a surgical text edit to a file",
+        "{\"properties\":{\"path\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"replacement\":{\"type\":\"string\"}},\"required\":[\"path\",\"target\",\"replacement\"],\"type\":\"object\"}",
+    )?
+
+    let frame_turn1 = zapd.ir.ContextFrame.new().with_memory_ordering(.SortById)
+    frame_turn1.push_block(zapd.ir.ContextBlock.pinned_prefix(
+        "sys",
+        "You are an expert systems engineer working on the ZapD speculative decoder and ctxir cache platform. Always emit valid canonical JSON tool calls and preserve prefix cache stability.",
+    )?)?
+    frame_turn1.push_block(zapd.ir.ContextBlock.tool_set("mcp-tools", [tool_read, tool_edit])?)?
+    frame_turn1.push_block(zapd.ir.ContextBlock.memory_slice(
+        "src-controller",
+        "pub fn verify_greedy_lossless(draft: [u32], target_next: [u32], prev_kv_len: u64) -> VerificationOutcome { let accepted = 0; while accepted < check_len && draft[accepted] == target_next[accepted] { accepted += 1 } let rollback_len = draft_len - accepted; let next_kv_len = prev_kv_len + accepted + 1 }",
+        .Some(zapd.ir.Provenance { source_id: "src/controller.blood", version: .Some("v0.1.0"), scope: .Some("workspace") }),
+    )?)?
+    frame_turn1.push_block(zapd.ir.ContextBlock.turn(
+        "u1",
+        .User,
+        "Refactor verify_greedy_lossless to report rollback_len and emit an edit_file tool call.",
+        .None,
+        .None,
+    )?)?
+    frame_turn1.push_block(zapd.ir.ContextBlock.ephemeral("clock", "ts=2026-12-26T13:30:00Z"))?
+
+    // Turn 2: Update ephemeral clock + append Turn 2 -> stable prefix hash stays 100% IDENTICAL!
+    let frame_turn2 = frame_turn1.clone()
+    frame_turn2.upsert_ephemeral("clock", "ts=2026-12-26T13:30:12Z")?
+    frame_turn2.push_block(zapd.ir.ContextBlock.turn(
+        "u2",
+        .User,
+        "Now explain the KV rollback invariant and emit a read_file tool call for src/controller.blood.",
+        .None,
+        .None,
+    )?)?
+
+    let chain1 = frame_turn1.prefix_chain()
+    let chain2 = frame_turn2.prefix_chain()
+    let pmatch = zapd.ir.compare_prefix_chains(chain1, chain2)
+    let hit_pct = (pmatch.prefix_hit_ratio * 100.0).to_u64()
+
+    print_line("ctxir Stable Prefix Hash (Turn 1): ${frame_turn1.stable_prefix_hash()}")?
+    print_line("ctxir Stable Prefix Hash (Turn 2): ${frame_turn2.stable_prefix_hash()}")?
+    print_line("ctxir Turn1 -> Turn2 Prefix Reuse: ${hit_pct}% (${pmatch.matched_blocks}/${pmatch.total_right_blocks} blocks matched)")?
+    print_line("")?
+
+    let cfg = zapd.controller.ZapConfig { min_block_len: 2, max_block_len: 32, batch_size: 1 }
+    let eng = zapd.engine.ZapEngine.new(cfg)
+
+    let target_code_edit = "I will update verify_greedy_lossless in src/controller.blood to track rollback_len and next_kv_len.\n{\"name\":\"edit_file\",\"arguments\":{\"path\":\"src/controller.blood\",\"target\":\"let rollback_len = draft_len - accepted; let next_kv_len = prev_kv_len + accepted + 1\",\"replacement\":\"let rollback_len = draft_len - accepted; let emitted = accepted + 1; let next_kv_len = prev_kv_len + emitted\"}}\nAfter applying this change, verify_greedy_lossless guarantees rollback_len = draft_len - accepted and next_kv_len = prev_kv_len + accepted + 1."
+
+    let target_turn2_out = "The KV-cache rollback invariant in verify_greedy_lossless guarantees that rollback_len = draft_len - accepted and next_kv_len = prev_kv_len + accepted + 1 on every verification step.\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"src/controller.blood\",\"start_line\":1}}\nNotice that the ctxir stable prefix hash remains identical across turns because ephemeral timestamps are strictly emitted last."
+
+    let r1 = zapd.engine.run_lossless_sim(mut eng, "Turn 1: Code Edit + MCP Tool Call", frame_turn1, target_code_edit, 0)
+    let r2 = zapd.engine.run_lossless_sim(mut eng, "Turn 2: Warm SAM + Prefix Cache Hit", frame_turn2, target_turn2_out, hit_pct)
+
+    print_line("Workload 1: ${r1.workload_name}")?
+    print_line("  Target tokens: ${r1.total_target_tokens} | AR passes: ${r1.autoregressive_passes} | ZapD passes: ${r1.zapd_passes}")?
+    print_line("  Mean accepted+bonus tau: ${fmt_x100(r1.mean_tau_x100)} tok/pass (${fmt_x100(r1.speedup_x100)}x fewer target forward passes) | Lossless: ${r1.exact_lossless}")?
+    print_line("")?
+
+    print_line("Workload 2: ${r2.workload_name}")?
+    print_line("  Target tokens: ${r2.total_target_tokens} | AR passes: ${r2.autoregressive_passes} | ZapD passes: ${r2.zapd_passes}")?
+    print_line("  Mean accepted+bonus tau: ${fmt_x100(r2.mean_tau_x100)} tok/pass (${fmt_x100(r2.speedup_x100)}x fewer target forward passes) | Lossless: ${r2.exact_lossless}")?
+    print_line("  ctxir Prefix Cache Hit: ${r2.prefix_hit_pct}% | O(1) Prefix-Keyed SAM Cache Hits: ${r2.sam_cache_hits}")?
+
+    let m = eng.metrics()
+    print_line("")?
+    print_line("Aggregate ZapD Engine Telemetry:")?
+    print_line("  Total steps: ${m.steps} | Emitted: ${m.total_emitted} | Accepted: ${m.total_accepted}/${m.total_drafted} (${m.accept_rate_milli / 10}%)")?
+    print_line("  Channel wins -> HotSAM: ${m.hot_sam_wins}, Structural: ${m.structural_wins}, WarmSAM: ${m.warm_sam_wins}, Transition: ${m.transition_wins}")?
+    print_line("  Final scheduled block length L: ${m.current_block_len}")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cmd: str = if args.len() > 0 { args[0] } else { "bench" }
+        let res = try {
+            if cmd == "version" || cmd == "--version" {
+                print_line("zapd 0.1.0 (Blood native universal block-parallel speculative decoder + ctxir IR)")?
+            } else if cmd == "serve" {
+                let port: u16 = 8790
+                let batch_size: u64 = 1
+                let i: u64 = 1
+                while i < args.len() {
+                    if args[i] == "--port" && i + 1 < args.len() {
+                        port = (std.num.parse_u64(args[i + 1]) ?? 8790).to_u16()
+                        i += 2
+                    } else if args[i] == "--batch-size" && i + 1 < args.len() {
+                        batch_size = std.num.parse_u64(args[i + 1]) ?? 1
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+                zapd.server.serve_http(port, batch_size)?
+            } else if cmd == "hash" {
+                let txt = if args.len() > 1 { args[1] } else { "You are a systems architect." }
+                let f = zapd.ir.ContextFrame.new()
+                f.push_block(zapd.ir.ContextBlock.pinned_prefix("sys", txt)?)?
+                print_line("block_canonical=${f.ordered_blocks()[0].canonical_json()}")?
+                print_line("root_prefix_hash=${f.root_prefix_hash()}")?
+            } else {
+                run_bench()?
+            }
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("zapd error")
+                return 1
+            }
+        }
+        let _ = res
+        0
+    }
+}

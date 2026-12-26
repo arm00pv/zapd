@@ -1,0 +1,96 @@
+# ZapD — Universal Block-Parallel Speculative Decoder + `ctxir` Context IR (Native Blood)
+
+[![CI](https://github.com/arm00pv/zapd/actions/workflows/ci.yml/badge.svg)](https://github.com/arm00pv/zapd/actions/workflows/ci.yml)
+[![Language: Blood](https://img.shields.io/badge/language-Blood%20v0.0.24-dc2626.svg)](https://blood-lang.org/)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
+**ZapD** ("Zapping Decoder") is a **universal, training-agnostic, 100% lossless block-parallel speculative decoder** built natively in **[Blood](https://blood-lang.org/)** (`v0.0.24+`) on Windows, Linux, and macOS — fused directly with the **[`ctxir`](https://github.com/arm00pv/ctxir) 5-Strata Context IR** (`PinnedPrefix` → `ToolSet` → `MemorySlice` → `Turn` → `Ephemeral`).
+
+---
+
+## Measured Live Results (Local Ollama `lfm3:latest` via Native Blood Sidecar on Windows 11)
+
+Reproducible via `python python/ollama_live_bench.py --model lfm3:latest`:
+
+| Live Workload (`lfm3:latest`, `temperature=0`) | AR Forward Passes | ZapD Forward Passes | Mean $\tau$ (Pass Reduction) | Lossless? |
+| :--- | ---: | ---: | ---: | :---: |
+| **1. Live Code Refactor (`MemorySlice` Copy-Zap)** | `144` | **`22`** | **`6.55x`** | `100% Exact` |
+| **2. Live Structured MCP Tool Call (`ToolSet` Structural Zap)** | `102` | **`38`** | **`2.68x`** | `100% Exact` |
+| **3. Live Turn-2 Summary (Warm SAM + Session Reuse)** | `199` | **`117`** | **`1.70x`** | `100% Exact` |
+| **Aggregate Live Session (`zapd_mean_tau_milli`)** | **`445`** | **`177`** | **`2.52x`** | **`100% Exact`** |
+
+- **Byte-for-Byte `ctxir` BLAKE3 Parity:** Blood `zapd.dll` and Rust `ctxir-core` emit identical 64-char hex `ctxir:prefix:v1` cumulative prefix hashes (`e61ff4f94cd9f827...`).
+- **In-Process C-ABI Speed:** `78.8 µs/call` from Python 3.14 `ctypes` into zero-`Unsafe` Blood `zapd.dll` (`16`-token block proposal).
+- **Zero-Training & Model-Agnostic:** Operates purely on target `u32` token IDs — zero draft weights to train, works across any tokenizer or LLM family.
+
+---
+
+## What ZapD Combines
+
+- **From `ctxir` ([arm00pv/ctxir](https://github.com/arm00pv/ctxir)):** 5 ordered Cache Strata, recursive canonical JSON, byte-for-byte compatible `ctxir:prefix:v1` BLAKE3 cumulative prefix-hash chains, BLAKE3 Rendezvous (HRW) replica affinity routing, and **prefix-hash-keyed SAM shard caching** ($\mathcal{O}(1)$ mount on cache hit).
+- **From SAM / SuffixDecoding:** $\mathcal{O}(1)$-amortized **Stratum-Weighted Suffix Automaton** with `prev_endpos` historical-match tracking (so online self-extension never masks prior buffer continuations).
+- **From DFlash2 & DSpark:** **Semi-Autoregressive Candidate Path Selector** + **Deduplicated Multi-Branch `DraftTree`** fusing Hot SAM, Warm Session SAM, Canonical Tool Zapper, and an Online Bigram/Trigram Transition Graph to kill suffix decay.
+- **From DSpark & PARD-2:** **Confidence-Scheduled Dynamic Block Sizing** (the *Zap Controller*) adapting $L \in [L_{\min}, L_{\max}]$ from live target entropy, rolling prefix survival $\hat{\alpha}$, and hardware/batch roofline load — emitting `EscalationHint` signals for `ctxir`'s `EscalationRouter`.
+- **From Blood (`pkg/verify` + `cdylib` + `std.sys.Net`):**
+  - **950+ randomized property-based proofs** via `pkg/verify` proving stratum ordering, 100% lossless greedy + multi-branch tree verification, exact KV-cache rollback (`accepted + rollback == draft_len`, `next_kv_len == prev_kv_len + emitted`), and stochastic rejection-sampling bounds.
+  - Compiles to a standalone native executable (`zapd.exe`), a **zero-dependency HTTP/1.1 sidecar** (`zapd serve` with `/ui` & `/metrics/prometheus`), and a **zero-`Unsafe` C-ABI shared library** (`zapd.dll` + auto-generated `zapd.h`).
+
+---
+
+## Native Windows Setup (Zero-UAC)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\setup-blood-windows.ps1
+```
+
+Handles every native Windows caveat automatically:
+1. Installs Blood `v0.0.24+` into `%LOCALAPPDATA%\Programs\Blood` (SHA-256 verified, zero UAC).
+2. Extracts portable **LLVM 23.1.7** (`clang.exe`, `lld-link.exe`, `LLVM-C.dll`) into `%LOCALAPPDATA%\Programs\LLVM` using `--long=31` zstd decompression (`window_log_max=31`).
+3. Wires both into your User `PATH`.
+
+---
+
+## Quickstart: Build, Test, Sidecar & Live Ollama Benchmark
+
+```powershell
+# 1. Lock verified Blood deps, typecheck, lint & run all unit + pkg/verify property proofs
+blood pkg lock
+blood check
+blood lint
+blood test --show-output
+
+# 2. Build standalone native CLI & run offline lossless benchmark
+blood build zapd.cli.main -o dist\zapd.exe
+.\dist\zapd.exe bench
+
+# 3. Start the zero-dependency native Blood HTTP/1.1 sidecar (Dashboard at http://127.0.0.1:8790/ui)
+.\dist\zapd.exe serve --port 8790
+
+# 4. Build zero-Unsafe native Windows C-ABI shared library + C header
+blood build zapd --emit cdylib --emit-header dist\zapd.h -o dist\zapd.dll
+
+# 5. Run Python ctypes bridge + Rust ctxir-core BLAKE3 parity check
+python python\zapd_bridge.py
+
+# 6. Run live end-to-end benchmark against a local Ollama model (127.0.0.1:11434)
+python python\ollama_live_bench.py --model lfm3:latest
+```
+
+---
+
+## Architecture Layout
+
+| File | Responsibility |
+| :--- | :--- |
+| `package.blood` | Blood manifest (`ffi.symbols: ["zapd_*"]`, `verify` test dep, Windows PE `VERSIONINFO`) |
+| `src/ir.blood` | Blood-native `ctxir` 5-Strata IR, canonical JSON, exact `ctxir:prefix:v1` BLAKE3 chain & HRW routing |
+| `src/sam.blood` | Stratum-Weighted Suffix Automaton (with `prev_endpos`) + Online Bigram/Trigram Transition Graph |
+| `src/controller.blood` | DFlash2/DSpark Path Selector, Multi-Branch `DraftTree`, Confidence-Scheduled Zap Controller, Lossless Verifiers |
+| `src/engine.blood` | Unified `ZapEngine` (prefix-hash SAM caching + multi-channel drafting) & lossless E2E simulator |
+| `src/server.blood` | Zero-dependency native Blood HTTP/1.1 sidecar (`/zap/*`, `/metrics/prometheus`, live `/ui` dashboard) |
+| `src/ffi.blood` | Memory-safe `@export("zapd_*")` C-ABI for `zapd.dll` + auto-generated `zapd.h` |
+| `src/main.blood` | Native CLI (`bench`, `serve`, `hash`, `version`) |
+| `src/zapd_tests.blood` | 12 unit & `pkg/verify` property tests (950 randomized trials) |
+| `python/zapd_bridge.py` | Zero-dependency Python `ctypes` bridge + Rust `ctxir-core` BLAKE3 parity check |
+| `python/ollama_live_bench.py` | Live local Ollama benchmark streaming real completions through the Blood sidecar + DLL |
+| `scripts/setup-blood-windows.ps1` | Reproducible zero-UAC native Windows Blood + LLVM setup script |

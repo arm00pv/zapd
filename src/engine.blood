@@ -1,0 +1,325 @@
+namespace zapd.engine
+
+// Unified ZapD Engine combining:
+// 1. ctxir 5-Strata Context IR + BLAKE3 Prefix-Hash SAM Shard Caching
+// 2. Dual-Tier Stratum-Weighted Suffix Automaton (Hot Request SAM + Warm Session SAM)
+// 3. Online Bigram/Trigram Transition Graph (semi-autoregressive refiner)
+// 4. Canonical / MCP Tool Schema Structural Zapper
+// 5. Confidence-Scheduled Dynamic Block Controller + Lossless Verifier
+
+@derive(Show)
+pub struct ZapMetrics {
+    pub steps: u64
+    pub total_drafted: u64
+    pub total_accepted: u64
+    pub total_emitted: u64
+    pub mean_tau_milli: u64
+    pub accept_rate_milli: u64
+    pub current_block_len: u64
+    pub sam_cache_hits: u64
+    pub sam_cache_misses: u64
+    pub hot_sam_wins: u64
+    pub warm_sam_wins: u64
+    pub structural_wins: u64
+    pub transition_wins: u64
+}
+
+pub struct ZapEngine {
+    pub hot_sam: zapd.sam.SuffixAutomaton
+    pub warm_sam: zapd.sam.SuffixAutomaton
+    pub structural_sam: zapd.sam.SuffixAutomaton
+    pub transitions: zapd.sam.OnlineTransitionGraph
+    pub controller: zapd.controller.ZapControllerState
+    /// Cached Hot SAM shards keyed by ctxir stable prefix BLAKE3 hash for O(1) prefix reuse.
+    pub prefix_sam_cache: Map<str, zapd.sam.SuffixAutomaton>
+    pub sam_cache_hits: u64
+    pub sam_cache_misses: u64
+    pub hot_sam_wins: u64
+    pub warm_sam_wins: u64
+    pub structural_wins: u64
+    pub transition_wins: u64
+}
+
+pub fn ZapEngine.new(config: zapd.controller.ZapConfig) -> ZapEngine {
+    ZapEngine {
+        hot_sam: zapd.sam.SuffixAutomaton.new()
+        warm_sam: zapd.sam.SuffixAutomaton.new()
+        structural_sam: zapd.sam.SuffixAutomaton.new()
+        transitions: zapd.sam.OnlineTransitionGraph.new()
+        controller: zapd.controller.ZapControllerState.new(config)
+        prefix_sam_cache: Map.new()
+        sam_cache_hits: 0
+        sam_cache_misses: 0
+        hot_sam_wins: 0
+        warm_sam_wins: 0
+        structural_wins: 0
+        transition_wins: 0
+    }
+}
+
+/// Ingest a ctxir ContextFrame into ZapD:
+/// - Computes its deterministic BLAKE3 stable prefix hash (PinnedPrefix + ToolSet + MemorySlice).
+/// - If cached, mounts the pre-indexed stable SAM shard in O(1) and only indexes new Turn/Ephemeral blocks!
+/// - Automatically indexes canonical ToolSet schemas into the Structural Zapper.
+pub fn ZapEngine.ingest_frame(mut eng: ZapEngine, frame: zapd.ir.ContextFrame) -> str {
+    let ordered = frame.ordered_blocks()
+    let stable_hash = frame.stable_prefix_hash()
+
+    if eng.prefix_sam_cache.get_cloned(stable_hash) is .Some(cached_sam) {
+        eng.hot_sam = cached_sam
+        eng.sam_cache_hits += 1
+    } else {
+        let fresh = zapd.sam.SuffixAutomaton.new()
+        for i in 0..ordered.len() {
+            let blk = ordered[i]
+            if blk.stratum.rank() <= 2 {
+                let toks = zapd.sam.fast_utf8_tokens(blk.draft_text())
+                fresh.extend_slice(toks, blk.stratum.rank())
+                eng.transitions.observe_sequence(toks)
+                if blk.stratum == .ToolSet {
+                    eng.structural_sam.extend_slice(toks, 1)
+                }
+            }
+        }
+        eng.prefix_sam_cache.insert(stable_hash.clone(), fresh.clone())
+        eng.hot_sam = fresh
+        eng.sam_cache_misses += 1
+    }
+
+    // Index Turn and Ephemeral blocks into the active Hot SAM (never mutating the cached stable shard).
+    for i in 0..ordered.len() {
+        let blk = ordered[i]
+        if blk.stratum.rank() >= 3 {
+            let toks = zapd.sam.fast_utf8_tokens(blk.draft_text())
+            eng.hot_sam.extend_slice(toks, blk.stratum.rank())
+            eng.transitions.observe_sequence(toks)
+        }
+    }
+
+    stable_hash
+}
+
+/// Ingest pre-tokenized prompt tokens with explicit ctxir stratum ranks (for live LLM tokenizers).
+pub fn ZapEngine.ingest_tokens(mut eng: ZapEngine, tokens: [u32], strata: [u8]) {
+    let n = tokens.len()
+    for i in 0..n {
+        let s: u8 = if i < strata.len() { strata[i] } else { 3 }
+        eng.hot_sam.extend(tokens[i], s)
+        if s == 1 {
+            eng.structural_sam.extend(tokens[i], 1)
+        }
+    }
+    eng.transitions.observe_sequence(tokens)
+}
+
+/// Propose the optimal dynamic block-parallel draft using all active ZapD channels +
+/// DFlash2/DSpark Semi-Autoregressive Candidate Path Selection.
+pub fn ZapEngine.propose(mut eng: ZapEngine, recent_context: [u32]) -> Option<zapd.controller.SelectedDraft> {
+    let scheduled_len = eng.controller.current_block_len
+    let cands: Vec<zapd.sam.CandidateSpan> = []
+
+    if eng.hot_sam.propose(recent_context, scheduled_len, .HotSam) is .Some(span) {
+        cands.push(move span)
+    }
+    if eng.structural_sam.propose(recent_context, scheduled_len, .StructuralZap) is .Some(span) {
+        cands.push(move span)
+    }
+    if eng.warm_sam.propose(recent_context, scheduled_len, .WarmSam) is .Some(span) {
+        cands.push(move span)
+    }
+    if eng.transitions.propose(recent_context, std.num.min(scheduled_len, 8u64)) is .Some(span) {
+        cands.push(move span)
+    }
+
+    let picked = zapd.controller.select_best_path(
+        cands,
+        recent_context,
+        eng.transitions,
+        scheduled_len,
+        eng.controller.config.batch_size,
+    )
+
+    if picked is .Some(draft) {
+        match draft.source {
+            .HotSam => eng.hot_sam_wins += 1
+            .WarmSam => eng.warm_sam_wins += 1
+            .StructuralZap => eng.structural_wins += 1
+            .OnlineTransition => eng.transition_wins += 1
+        }
+        return .Some(draft)
+    }
+    .None
+}
+
+/// Propose a multi-branch DFlash2-style verification DraftTree fusing all ZapD channels.
+pub fn ZapEngine.propose_tree(
+    eng: ZapEngine,
+    recent_context: [u32],
+    max_branches: u64,
+    max_nodes: u64,
+) -> zapd.controller.DraftTree {
+    let scheduled_len = eng.controller.current_block_len
+    let cands: Vec<zapd.sam.CandidateSpan> = []
+
+    if eng.hot_sam.propose(recent_context, scheduled_len, .HotSam) is .Some(span) {
+        cands.push(move span)
+    }
+    if eng.structural_sam.propose(recent_context, scheduled_len, .StructuralZap) is .Some(span) {
+        cands.push(move span)
+    }
+    if eng.warm_sam.propose(recent_context, scheduled_len, .WarmSam) is .Some(span) {
+        cands.push(move span)
+    }
+    if eng.transitions.propose(recent_context, std.num.min(scheduled_len, 8u64)) is .Some(span) {
+        cands.push(move span)
+    }
+
+    zapd.controller.build_draft_tree(cands, max_branches, max_nodes)
+}
+
+/// Reset request-scoped Hot SAM while preserving Warm Session SAM and Prefix-Keyed SAM Cache.
+pub fn ZapEngine.reset_request(mut eng: ZapEngine) {
+    eng.hot_sam = zapd.sam.SuffixAutomaton.new()
+}
+
+/// Verify a proposed draft losslessly against the target model's next-token outputs,
+/// update Hot/Warm SAMs and Online Transition Graph, and adapt the Zap Controller.
+pub fn ZapEngine.verify_and_commit(
+    mut eng: ZapEngine,
+    draft: [u32],
+    target_next: [u32],
+    prev_kv_len: u64,
+    entropy_milli: u64,
+) -> zapd.controller.VerificationOutcome {
+    let outcome = zapd.controller.verify_greedy_lossless(
+        draft,
+        target_next,
+        prev_kv_len,
+        mut eng.controller,
+        entropy_milli,
+    )
+
+    // Feed all verified tokens into Hot SAM, Warm Session SAM, and Online Transition Graph.
+    for i in 0..outcome.verified_tokens.len() {
+        let tok = outcome.verified_tokens[i]
+        eng.hot_sam.extend(tok, 3)
+        eng.warm_sam.extend(tok, 3)
+    }
+    eng.transitions.observe_sequence(outcome.verified_tokens)
+    outcome
+}
+
+pub fn ZapEngine.metrics(eng: ZapEngine) -> ZapMetrics {
+    let st = eng.controller
+    let mean_tau: u64 = if st.total_steps == 0 {
+        1000
+    } else {
+        (st.total_emitted * 1000) / st.total_steps
+    }
+    let accept_rate: u64 = if st.total_drafted == 0 {
+        0
+    } else {
+        (st.total_accepted * 1000) / st.total_drafted
+    }
+    ZapMetrics {
+        steps: st.total_steps
+        total_drafted: st.total_drafted
+        total_accepted: st.total_accepted
+        total_emitted: st.total_emitted
+        mean_tau_milli: mean_tau
+        accept_rate_milli: accept_rate
+        current_block_len: st.current_block_len
+        sam_cache_hits: eng.sam_cache_hits
+        sam_cache_misses: eng.sam_cache_misses
+        hot_sam_wins: eng.hot_sam_wins
+        warm_sam_wins: eng.warm_sam_wins
+        structural_wins: eng.structural_wins
+        transition_wins: eng.transition_wins
+    }
+}
+
+/// Run a deterministic lossless generation simulation comparing Autoregressive (1 tok/pass)
+/// vs ZapD Block-Parallel Speculative Decoding against an exact target token stream.
+/// Verifies bit-for-bit token equality on every single generated token!
+@derive(Show)
+pub struct SimReport {
+    pub workload_name: str
+    pub total_target_tokens: u64
+    pub autoregressive_passes: u64
+    pub zapd_passes: u64
+    pub speedup_x100: u64
+    pub mean_tau_x100: u64
+    pub exact_lossless: bool
+    pub prefix_hit_pct: u64
+    pub sam_cache_hits: u64
+}
+
+pub fn run_lossless_sim(
+    mut eng: ZapEngine,
+    workload_name: str,
+    frame: zapd.ir.ContextFrame,
+    target_output_text: str,
+    prefix_hit_pct: u64,
+) -> SimReport {
+    let _ = eng.ingest_frame(frame)
+    let target_tokens = zapd.sam.fast_utf8_tokens(target_output_text)
+    let generated: Vec<u32> = Vec.with_capacity(target_tokens.len())
+    let kv_len: u64 = 256
+    let pos: u64 = 0
+    let passes: u64 = 0
+
+    while pos < target_tokens.len() {
+        passes += 1
+        let draft_vec: Vec<u32> = []
+        if eng.propose(generated) is .Some(sel) {
+            draft_vec = sel.tokens
+        }
+
+        // Build target verification window [t_pos .. t_{pos + draft_len}] (draft_len + 1 tokens).
+        let need = draft_vec.len() + 1
+        let avail = target_tokens.len() - pos
+        let win_len = std.num.min(need, avail)
+        let target_win: Vec<u32> = Vec.with_capacity(win_len)
+        for k in 0..win_len {
+            target_win.push(target_tokens[pos + k])
+        }
+
+        // Synthetic realistic entropy: low when draft matches first token, higher on novel fork.
+        let entropy: u64 = if !draft_vec.is_empty() && !target_win.is_empty() && draft_vec[0] == target_win[0] {
+            320
+        } else {
+            1150
+        }
+
+        let outcome = eng.verify_and_commit(draft_vec, target_win, kv_len, entropy)
+        kv_len = outcome.next_kv_len
+        for k in 0..outcome.verified_tokens.len() {
+            generated.push(outcome.verified_tokens[k])
+        }
+        pos += outcome.emitted_count
+    }
+
+    let exact = generated.len() == target_tokens.len()
+    if exact {
+        for i in 0..generated.len() {
+            if generated[i] != target_tokens[i] {
+                exact = false
+                break
+            }
+        }
+    }
+
+    let total = target_tokens.len()
+    let speedup_x100: u64 = if passes == 0 { 100 } else { (total * 100) / passes }
+    SimReport {
+        workload_name: workload_name.clone()
+        total_target_tokens: total
+        autoregressive_passes: total
+        zapd_passes: passes
+        speedup_x100
+        mean_tau_x100: speedup_x100
+        exact_lossless: exact
+        prefix_hit_pct
+        sam_cache_hits: eng.sam_cache_hits
+    }
+}

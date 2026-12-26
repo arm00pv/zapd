@@ -1,0 +1,277 @@
+namespace zapd.ffi
+
+// Memory-safe native Windows C-ABI exports (`zapd.dll` + `zapd.h`).
+// Callable directly from Python (`ctypes` / PyTorch / vLLM / SGLang), C++ (`llama.cpp`), and Rust (`ctxir-proxy`).
+// Zero `std.Unsafe`: Blood natively marshals `[T]` / `mut [T]` to `(const T *, size_t)` / `(T *, size_t)`.
+
+/// Stateless high-speed ZapD proposal call over raw target-model token IDs.
+/// - `prompt_tokens`: prompt/context token IDs (`u32`)
+/// - `prompt_strata`: ctxir stratum rank per prompt token (`0..4`, may be empty to default to `3`)
+/// - `recent_tokens`: generated output tokens so far
+/// - `max_len`: scheduled draft block length L
+/// - `out_draft`: caller-allocated output buffer for drafted token IDs
+/// - `out_conf_milli`: caller-allocated output buffer for per-token confidence (0..1000)
+/// Returns number of drafted tokens written into `out_draft`.
+@export("zapd_propose_block")
+pub fn zapd_propose_block(
+    prompt_tokens: [u32],
+    prompt_strata: [u8],
+    recent_tokens: [u32],
+    max_len: u64,
+    batch_size: u64,
+    mut out_draft: [u32],
+    mut out_conf_milli: [u32],
+) -> u64 {
+    if max_len == 0 || out_draft.len() == 0 {
+        return 0
+    }
+    let sam = zapd.sam.SuffixAutomaton.new()
+    let trans = zapd.sam.OnlineTransitionGraph.new()
+
+    for i in 0..prompt_tokens.len() {
+        let s: u8 = if i < prompt_strata.len() { prompt_strata[i] } else { 3 }
+        sam.extend(prompt_tokens[i], s)
+    }
+    for i in 0..recent_tokens.len() {
+        sam.extend(recent_tokens[i], 3)
+    }
+    trans.observe_sequence(prompt_tokens)
+    trans.observe_sequence(recent_tokens)
+
+    let query: [u32] = if !recent_tokens.is_empty() { recent_tokens } else { prompt_tokens }
+    let eff_max = std.num.min(max_len, out_draft.len())
+
+    let cands: Vec<zapd.sam.CandidateSpan> = []
+    if sam.propose(query, eff_max, .HotSam) is .Some(s1) {
+        cands.push(move s1)
+    }
+    if trans.propose(query, std.num.min(eff_max, 8u64)) is .Some(s2) {
+        cands.push(move s2)
+    }
+
+    let picked = zapd.controller.select_best_path(cands, query, trans, eff_max, batch_size)
+    let .Some(sel) = picked else { return 0 }
+
+    let written = std.num.min(sel.tokens.len(), out_draft.len())
+    for i in 0..written {
+        out_draft[i] = sel.tokens[i]
+        if i < out_conf_milli.len() && i < sel.per_pos_confidence_milli.len() {
+            out_conf_milli[i] = sel.per_pos_confidence_milli[i]
+        }
+    }
+    written
+}
+
+/// Lossless greedy speculative verifier + exact KV-cache rollback calculator.
+/// Writes `[accepted_count, rollback_len, emitted_count, next_kv_len]` into `out_stats` (len >= 4)
+/// and verified tokens into `out_verified`. Returns `emitted_count`.
+@export("zapd_verify_greedy")
+pub fn zapd_verify_greedy(
+    draft: [u32],
+    target_next: [u32],
+    prev_kv_len: u64,
+    mut out_verified: [u32],
+    mut out_stats: [u64],
+) -> u64 {
+    let cfg = zapd.controller.ZapConfig {}
+    let ctrl = zapd.controller.ZapControllerState.new(cfg)
+    let outcome = zapd.controller.verify_greedy_lossless(draft, target_next, prev_kv_len, mut ctrl, 500)
+
+    let n = std.num.min(outcome.verified_tokens.len(), out_verified.len())
+    for i in 0..n {
+        out_verified[i] = outcome.verified_tokens[i]
+    }
+    if out_stats.len() >= 4 {
+        out_stats[0] = outcome.accepted_count
+        out_stats[1] = outcome.rollback_len
+        out_stats[2] = outcome.emitted_count
+        out_stats[3] = outcome.next_kv_len
+    }
+    outcome.emitted_count
+}
+
+/// Confidence-scheduled dynamic block-length controller step (DSpark + PARD-2).
+/// Writes `[next_block_len, next_ema_alpha_milli, next_ema_tau_milli, next_stall_streak, escalation_code]`
+/// into `out_state` (len >= 5), where `escalation_code`: 0 = StayFast, 1 = ContractBlock, 2 = EscalateModel.
+/// Returns `next_block_len`.
+@export("zapd_controller_step")
+pub fn zapd_controller_step(
+    accepted: u64,
+    draft_len: u64,
+    entropy_milli: u64,
+    batch_size: u64,
+    min_block: u64,
+    max_block: u64,
+    prev_ema_alpha_milli: u64,
+    prev_ema_tau_milli: u64,
+    prev_block_len: u64,
+    prev_stall_streak: u64,
+    mut out_state: [u64],
+) -> u64 {
+    let cfg = zapd.controller.ZapConfig {
+        min_block_len: if min_block == 0 { 1 } else { min_block }
+        max_block_len: if max_block < min_block { min_block } else { max_block }
+        batch_size: if batch_size == 0 { 1 } else { batch_size }
+    }
+    let st = zapd.controller.ZapControllerState {
+        config: cfg
+        ema_alpha_milli: prev_ema_alpha_milli
+        ema_tau_milli: prev_ema_tau_milli
+        current_block_len: prev_block_len
+        stall_streak: prev_stall_streak
+    }
+    let hint = st.record_step(accepted, draft_len, entropy_milli)
+    let hint_code: u64 = match hint {
+        .StayFast => 0
+        .ContractBlock => 1
+        .EscalateModel => 2
+    }
+    if out_state.len() >= 5 {
+        out_state[0] = st.current_block_len
+        out_state[1] = st.ema_alpha_milli
+        out_state[2] = st.ema_tau_milli
+        out_state[3] = st.stall_streak
+        out_state[4] = hint_code
+    }
+    st.current_block_len
+}
+
+/// Compute exact ctxir-compatible cumulative BLAKE3 prefix hash (`ctxir:prefix:v1`) over
+/// concatenated canonical block JSON bytes with lengths in `block_lens`.
+/// Writes 64 ASCII hex bytes into `out_hex` (requires `out_hex.len() >= 64`). Returns 64 on success, 0 on error.
+@export("zapd_ctxir_prefix_hash")
+pub fn zapd_ctxir_prefix_hash(
+    concat_canonical_blocks: [u8],
+    block_lens: [u64],
+    mut out_hex: [u8],
+) -> u64 {
+    if out_hex.len() < 64 {
+        return 0
+    }
+    let running: [u8; 32] = std.hash.blake3(b"ctxir:prefix:v1")
+    let offset: u64 = 0
+    for i in 0..block_lens.len() {
+        let blen = block_lens[i]
+        if offset + blen > concat_canonical_blocks.len() {
+            return 0
+        }
+        let len_buf = std.bytes.Bytes.with_capacity(8)
+        len_buf.push_u64_le(blen)
+        let h = std.hash.Blake3.new()
+        h.update(running)
+        h.update(len_buf)
+        h.update(concat_canonical_blocks[offset..(offset + blen)])
+        running = h.finish()
+        offset += blen
+    }
+    let hex_str = zapd.ir.hex_encode_32(running)
+    let hex_bytes = std.bytes.of_str(hex_str)
+    for i in 0..64 {
+        out_hex[i] = hex_bytes[i]
+    }
+    64
+}
+
+/// Lossless stochastic speculative acceptance check (Leviathan/Chen rejection sampling).
+/// Returns `1` if accepted, `0` if rejected.
+@export("zapd_accept_stochastic")
+pub fn zapd_accept_stochastic(p_target_milli: u64, q_draft_milli: u64, u_uniform_milli: u64) -> u8 {
+    if zapd.controller.accept_stochastic_milli(p_target_milli, q_draft_milli, u_uniform_milli) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Propose a deduplicated multi-branch verification tree (DFlash2 + DSpark style) over raw token IDs.
+/// Writes flattened tree tokens to `out_tokens`, parent indices (`u64::MAX` for root children) to
+/// `out_parents`, and per-node confidences to `out_conf_milli`. Returns number of tree nodes written.
+@export("zapd_propose_tree")
+pub fn zapd_propose_tree(
+    prompt_tokens: [u32],
+    prompt_strata: [u8],
+    recent_tokens: [u32],
+    max_branches: u64,
+    max_nodes: u64,
+    mut out_tokens: [u32],
+    mut out_parents: [u64],
+    mut out_conf_milli: [u32],
+) -> u64 {
+    if max_branches == 0 || max_nodes == 0 || out_tokens.len() == 0 {
+        return 0
+    }
+    let sam = zapd.sam.SuffixAutomaton.new()
+    let trans = zapd.sam.OnlineTransitionGraph.new()
+    for i in 0..prompt_tokens.len() {
+        let s: u8 = if i < prompt_strata.len() { prompt_strata[i] } else { 3 }
+        sam.extend(prompt_tokens[i], s)
+    }
+    for i in 0..recent_tokens.len() {
+        sam.extend(recent_tokens[i], 3)
+    }
+    trans.observe_sequence(prompt_tokens)
+    trans.observe_sequence(recent_tokens)
+
+    let query: [u32] = if !recent_tokens.is_empty() { recent_tokens } else { prompt_tokens }
+    let cands: Vec<zapd.sam.CandidateSpan> = []
+    if sam.propose(query, max_nodes, .HotSam) is .Some(s1) {
+        cands.push(move s1)
+    }
+    if trans.propose(query, std.num.min(max_nodes, 8u64)) is .Some(s2) {
+        cands.push(move s2)
+    }
+
+    let cap = std.num.min(max_nodes, out_tokens.len())
+    let tree = zapd.controller.build_draft_tree(cands, max_branches, cap)
+    let n = std.num.min(tree.tokens.len(), out_tokens.len())
+    for i in 0..n {
+        out_tokens[i] = tree.tokens[i]
+        if i < out_parents.len() { out_parents[i] = tree.parents[i] }
+        if i < out_conf_milli.len() { out_conf_milli[i] = tree.confidence_milli[i] }
+    }
+    n
+}
+
+/// Lossless Tree Speculative Verification over a flattened DraftTree.
+/// Writes `[accepted_count, rollback_len, emitted_count, next_kv_len]` into `out_stats`
+/// and verified tokens into `out_verified`. Returns `emitted_count`.
+@export("zapd_verify_tree")
+pub fn zapd_verify_tree(
+    tree_tokens: [u32],
+    tree_parents: [u64],
+    root_target_tok: u32,
+    node_target_next: [u32],
+    prev_kv_len: u64,
+    mut out_verified: [u32],
+    mut out_stats: [u64],
+) -> u64 {
+    let n = std.num.min(tree_tokens.len(), tree_parents.len())
+    let toks: Vec<u32> = Vec.with_capacity(n)
+    let pars: Vec<u64> = Vec.with_capacity(n)
+    let confs: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        toks.push(tree_tokens[i])
+        pars.push(tree_parents[i])
+        confs.push(500)
+    }
+    let tree = zapd.controller.DraftTree {
+        tokens: toks
+        parents: pars
+        confidence_milli: confs
+        branch_count: 1
+    }
+    let ctrl = zapd.controller.ZapControllerState.new(zapd.controller.ZapConfig {})
+    let out = zapd.controller.verify_tree_lossless(tree, root_target_tok, node_target_next, prev_kv_len, mut ctrl, 500)
+
+    let wn = std.num.min(out.verified_tokens.len(), out_verified.len())
+    for i in 0..wn {
+        out_verified[i] = out.verified_tokens[i]
+    }
+    if out_stats.len() >= 4 {
+        out_stats[0] = out.accepted_count
+        out_stats[1] = out.rollback_len
+        out_stats[2] = out.emitted_count
+        out_stats[3] = out.next_kv_len
+    }
+    out.emitted_count
+}

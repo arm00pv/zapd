@@ -1,0 +1,475 @@
+namespace zapd.controller
+
+// The Zap Controller, Candidate Path Selector, and Lossless Speculative Verifier.
+//
+// Combines the strongest mechanisms from:
+// - DFlash2: Top-k candidate lattice + coherent path scoring across draft slots
+// - DSpark:  Semi-autoregressive suffix stabilization + confidence/load-scheduled dynamic length L
+// - PARD-2:  Consecutive prefix survival optimization (EMA alpha -> optimal verification width)
+
+@derive(Copy, Eq, Show)
+pub enum EscalationHint {
+    StayFast
+    ContractBlock
+    EscalateModel
+}
+
+@derive(Copy, Eq, Show)
+pub struct ZapConfig {
+    pub min_block_len: u64 = 2
+    pub max_block_len: u64 = 32
+    /// Target hardware concurrency / batch size (1 = local memory-bandwidth bound, >8 = compute bound).
+    pub batch_size: u64 = 1
+    /// Entropy threshold (in milli-nats, 1000 = 1.0 nat) above which ZapD treats a token as a thinking fork.
+    pub high_entropy_milli: u64 = 1400
+    /// Entropy threshold below which ZapD aggressively expands into autopilot zap spans.
+    pub low_entropy_milli: u64 = 450
+    /// Consecutive low-acceptance rounds before emitting an EscalateModel hint for ctxir's EscalationRouter.
+    pub escalate_streak_threshold: u64 = 5
+}
+
+@derive(Eq, Show)
+pub struct ZapControllerState {
+    pub config: ZapConfig
+    /// Rolling exponential moving average of per-token acceptance probability (0..1000 milli).
+    pub ema_alpha_milli: u64 = 650
+    /// Rolling exponential moving average of mean accepted tokens per step (milli-tokens, 1000 = 1.0).
+    pub ema_tau_milli: u64 = 3000
+    /// Current scheduled draft block length L.
+    pub current_block_len: u64 = 8
+    /// Consecutive rounds with high entropy and zero accepted draft tokens.
+    pub stall_streak: u64 = 0
+    pub total_steps: u64 = 0
+    pub total_drafted: u64 = 0
+    pub total_accepted: u64 = 0
+    pub total_emitted: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct SelectedDraft {
+    pub tokens: Vec<u32>
+    pub per_pos_confidence_milli: Vec<u32>
+    pub path_score_milli: u32
+    pub scheduled_len: u64
+    pub source: zapd.sam.DraftSource
+}
+
+@derive(Eq, Show)
+pub struct VerificationOutcome {
+    /// Number of draft tokens accepted before first mismatch (0..draft_len).
+    pub accepted_count: u64
+    /// Number of draft tokens rejected and rolled back from the KV cache.
+    pub rollback_len: u64
+    /// Total tokens emitted in this verification step (accepted_count + 1 bonus/correction token).
+    pub emitted_count: u64
+    /// Exact next KV-cache sequence length after rolling back rejected suffix tokens.
+    pub next_kv_len: u64
+    /// The verified output tokens guaranteed mathematically identical to the target model.
+    pub verified_tokens: Vec<u32>
+    pub escalation_hint: EscalationHint
+}
+
+pub fn ZapControllerState.new(config: ZapConfig) -> ZapControllerState {
+    let init_len = std.num.clamp(8u64, config.min_block_len, config.max_block_len)
+    ZapControllerState {
+        config
+        ema_alpha_milli: 650
+        ema_tau_milli: 3000
+        current_block_len: init_len
+        stall_streak: 0
+        total_steps: 0
+        total_drafted: 0
+        total_accepted: 0
+        total_emitted: 0
+    }
+}
+
+/// DFlash2 + DSpark Semi-Autoregressive Candidate Path Selector.
+/// Scores each candidate span by combining its source confidence with intra-block
+/// semi-autoregressive transition coherence from the OnlineTransitionGraph, and truncates
+/// the tail whenever predicted cumulative prefix survival drops below the cutoff threshold.
+pub fn select_best_path(
+    candidates: [zapd.sam.CandidateSpan],
+    context: [u32],
+    transitions: zapd.sam.OnlineTransitionGraph,
+    scheduled_len: u64,
+    batch_size: u64,
+) -> Option<SelectedDraft> {
+    if candidates.is_empty() || scheduled_len == 0 {
+        return .None
+    }
+
+    // Higher batch concurrency demands stricter per-slot survival cutoffs to prevent verification waste.
+    let survival_cutoff_milli: u64 = if batch_size <= 1 {
+        120
+    } else if batch_size <= 4 {
+        220
+    } else {
+        380
+    }
+
+    let best_idx: u64 = 0
+    let best_expected_yield: u64 = 0
+    let best_kept_len: u64 = 0
+    let best_scores: Vec<u32> = []
+
+    for c_idx in 0..candidates.len() {
+        let cand = candidates[c_idx]
+        let limit = std.num.min(scheduled_len, cand.tokens.len())
+        if limit == 0 { continue }
+
+        let pos_scores: Vec<u32> = Vec.with_capacity(limit)
+        let cum_survival: u64 = 1000
+        let expected_yield: u64 = 0
+        let kept: u64 = 0
+
+        let prev1: u32 = if !context.is_empty() { context[context.len() - 1] } else { 0 }
+        let prev2: Option<u32> = if context.len() >= 2 { .Some(context[context.len() - 2]) } else { .None }
+
+        for pos in 0..limit {
+            let tok = cand.tokens[pos]
+            let trans_score = if !context.is_empty() || pos > 0 {
+                transitions.score_transition_milli(prev2, prev1, tok)
+            } else {
+                500
+            }
+
+            // Blend candidate base confidence (75%) with semi-autoregressive local transition (25%),
+            // with mild suffix decay compensation as depth increases.
+            let raw_slot: u64 = (cand.confidence_milli.to_u64() * 75 + trans_score.to_u64() * 25) / 100
+            let decay_num: u64 = if pos < 20 { 100 - pos } else { 80 }
+            let slot_conf: u64 = std.num.min(990u64, (raw_slot * decay_num) / 100)
+
+            cum_survival = (cum_survival * slot_conf) / 1000
+            if pos > 0 && cum_survival < survival_cutoff_milli {
+                break
+            }
+            pos_scores.push(slot_conf.to_u32())
+            expected_yield += cum_survival
+            kept += 1
+
+            prev2 = .Some(prev1)
+            prev1 = tok
+        }
+
+        if kept > 0 && expected_yield > best_expected_yield {
+            best_expected_yield = expected_yield
+            best_idx = c_idx
+            best_kept_len = kept
+            best_scores = pos_scores
+        }
+    }
+
+    if best_kept_len == 0 {
+        return .None
+    }
+
+    let winner = candidates[best_idx]
+    let chosen_tokens: Vec<u32> = Vec.with_capacity(best_kept_len)
+    for k in 0..best_kept_len {
+        chosen_tokens.push(winner.tokens[k])
+    }
+    let avg_score = (best_expected_yield / best_kept_len).to_u32()
+
+    .Some(SelectedDraft {
+        tokens: chosen_tokens
+        per_pos_confidence_milli: best_scores
+        path_score_milli: avg_score
+        scheduled_len
+        source: winner.source
+    })
+}
+
+/// Confidence-Scheduled Dynamic Block Length Update (DSpark + PARD-2).
+/// Pure state transition updating EMA acceptance alpha, EMA tau, block length L, and escalation hint.
+pub fn ZapControllerState.record_step(
+    mut st: ZapControllerState,
+    accepted: u64,
+    draft_len: u64,
+    entropy_milli: u64,
+) -> EscalationHint {
+    st.total_steps += 1
+    st.total_drafted += draft_len
+    st.total_accepted += accepted
+    st.total_emitted += accepted + 1
+
+    let step_alpha_milli: u64 = if draft_len == 0 {
+        st.ema_alpha_milli
+    } else {
+        (accepted * 1000) / draft_len
+    }
+
+    // Smooth EMA: 0.70 * old + 0.30 * new
+    st.ema_alpha_milli = (st.ema_alpha_milli * 70 + step_alpha_milli * 30) / 100
+    let step_tau_milli = (accepted + 1) * 1000
+    st.ema_tau_milli = (st.ema_tau_milli * 70 + step_tau_milli * 30) / 100
+
+    // Stall / thinking-fork detector
+    if accepted == 0 && entropy_milli >= st.config.high_entropy_milli {
+        st.stall_streak += 1
+    } else if accepted >= 2 {
+        st.stall_streak = 0
+    } else if st.stall_streak > 0 {
+        st.stall_streak -= 1
+    }
+
+    // Dynamic block-length policy:
+    // 1. High-entropy thinking fork -> contract aggressively to avoid verification waste
+    // 2. Low-entropy autopilot or high acceptance -> expand rapidly ("ZAP!")
+    // 3. Hardware roofline cap shrinks max width under high server batch concurrency
+    let batch_cap: u64 = if st.config.batch_size <= 1 {
+        st.config.max_block_len
+    } else if st.config.batch_size <= 4 {
+        std.num.max(st.config.min_block_len, st.config.max_block_len / 2)
+    } else {
+        std.num.max(st.config.min_block_len, st.config.max_block_len / 4)
+    }
+
+    let next_len = st.current_block_len
+    if entropy_milli >= st.config.high_entropy_milli {
+        next_len = std.num.max(st.config.min_block_len, next_len / 2)
+    } else if draft_len > 0 && accepted == draft_len {
+        // Full block accepted! Double aggressively up to roofline cap.
+        next_len = std.num.min(batch_cap, next_len * 2)
+    } else if entropy_milli <= st.config.low_entropy_milli && st.ema_alpha_milli >= 650 {
+        next_len = std.num.min(batch_cap, next_len + 4)
+    } else if st.ema_alpha_milli >= 750 {
+        next_len = std.num.min(batch_cap, next_len + 2)
+    } else if st.ema_alpha_milli < 350 {
+        next_len = std.num.max(st.config.min_block_len, next_len / 2)
+    }
+
+    st.current_block_len = std.num.clamp(next_len, st.config.min_block_len, batch_cap)
+
+    if st.stall_streak >= st.config.escalate_streak_threshold {
+        .EscalateModel
+    } else if entropy_milli >= st.config.high_entropy_milli {
+        .ContractBlock
+    } else {
+        .StayFast
+    }
+}
+
+/// 100% Lossless Greedy Speculative Verifier + Exact KV-Cache Rollback Indexer.
+///
+/// Given `draft` tokens `[d_0, ..., d_{L-1}]` and target model's greedy verification outputs
+/// `target_next` `[t_0, ..., t_L]` (where `t_i` is the target's argmax token after seeing prefix + `d_0..d_{i-1}`):
+/// - Accepts `d_i` while `d_i == t_i`
+/// - Emits all accepted tokens PLUS the target's exact correction/bonus token `t_accepted`
+/// - Computes exact KV-cache rollback length `rollback_len = draft.len() - accepted`
+///   and `next_kv_len = prev_kv_len + accepted + 1`.
+///
+/// Mathematical guarantee: output tokens are bit-for-bit identical to running the target model autoregressively.
+pub fn verify_greedy_lossless(
+    draft: [u32],
+    target_next: [u32],
+    prev_kv_len: u64,
+    mut ctrl: ZapControllerState,
+    entropy_milli: u64,
+) -> VerificationOutcome {
+    let draft_len = draft.len()
+    let check_len = std.num.min(draft_len, target_next.len())
+    let accepted: u64 = 0
+
+    while accepted < check_len && draft[accepted] == target_next[accepted] {
+        accepted += 1
+    }
+
+    let verified: Vec<u32> = Vec.with_capacity(accepted + 1)
+    for i in 0..accepted {
+        verified.push(draft[i])
+    }
+    // Always append the target's correction token (on mismatch) or free bonus token (on full acceptance).
+    if accepted < target_next.len() {
+        verified.push(target_next[accepted])
+    }
+
+    let rollback_len = draft_len - accepted
+    let emitted = verified.len()
+    let next_kv_len = prev_kv_len + emitted
+    let hint = ctrl.record_step(accepted, draft_len, entropy_milli)
+
+    VerificationOutcome {
+        accepted_count: accepted
+        rollback_len
+        emitted_count: emitted
+        next_kv_len
+        verified_tokens: verified
+        escalation_hint: hint
+    }
+}
+
+/// Lossless stochastic speculative acceptance check (Leviathan et al. / Chen et al.).
+/// Accepts draft token if `u_milli * q_milli <= p_milli * 1000` (exact integer cross-multiplication
+/// avoiding float drift, where probabilities & uniform draw `u` are scaled to `[0, 1000]`).
+pub fn accept_stochastic_milli(p_target_milli: u64, q_draft_milli: u64, u_uniform_milli: u64) -> bool {
+    if p_target_milli >= q_draft_milli {
+        return true
+    }
+    if q_draft_milli == 0 {
+        return true
+    }
+    u_uniform_milli * q_draft_milli <= p_target_milli * 1000
+}
+
+/// Flattened multi-branch candidate verification tree (DFlash2 + Medusa/EAGLE tree-attention style).
+/// Node `i` has token `tokens[i]` and parent node index `parents[i]` (`std.u64.MAX` for root children).
+/// Deduplicates shared prefixes across candidate channels so verification budgets aren't wasted.
+@derive(Eq, Show)
+pub struct DraftTree {
+    pub tokens: Vec<u32>
+    pub parents: Vec<u64>
+    pub confidence_milli: Vec<u32>
+    pub branch_count: u64
+}
+
+@derive(Eq, Show)
+pub struct TreeVerifyOutcome {
+    pub accepted_count: u64
+    pub rollback_len: u64
+    pub emitted_count: u64
+    pub next_kv_len: u64
+    pub accepted_node_indices: Vec<u64>
+    pub verified_tokens: Vec<u32>
+    pub escalation_hint: EscalationHint
+}
+
+/// Build a deduplicated prefix-trie DraftTree from up to `max_branches` candidate spans,
+/// capped at `max_nodes` total verification nodes.
+pub fn build_draft_tree(
+    candidates: [zapd.sam.CandidateSpan],
+    max_branches: u64,
+    max_nodes: u64,
+) -> DraftTree {
+    let tokens: Vec<u32> = []
+    let parents: Vec<u64> = []
+    let confs: Vec<u32> = []
+    let branches_added: u64 = 0
+
+    if candidates.is_empty() || max_branches == 0 || max_nodes == 0 {
+        return DraftTree { tokens, parents, confidence_milli: confs, branch_count: 0 }
+    }
+
+    // Order candidates by descending confidence_milli (simple selection order, small K <= 8).
+    let used: Vec<bool> = Vec.filled(candidates.len(), false)
+    while branches_added < max_branches && branches_added < candidates.len() && tokens.len() < max_nodes {
+        let best_i: u64 = std.u64.MAX
+        let best_c: u32 = 0
+        for i in 0..candidates.len() {
+            if !used[i] && !candidates[i].tokens.is_empty() {
+                if best_i == std.u64.MAX || candidates[i].confidence_milli > best_c {
+                    best_i = i
+                    best_c = candidates[i].confidence_milli
+                }
+            }
+        }
+        if best_i == std.u64.MAX { break }
+        used[best_i] = true
+
+        let span = candidates[best_i]
+        let cur_parent: u64 = std.u64.MAX
+        let added_any = false
+        for pos in 0..span.tokens.len() {
+            let tok = span.tokens[pos]
+            // Deduplicate if an existing node already shares `(cur_parent, tok)`.
+            let found: u64 = std.u64.MAX
+            for idx in 0..tokens.len() {
+                if parents[idx] == cur_parent && tokens[idx] == tok {
+                    found = idx
+                    break
+                }
+            }
+            if found != std.u64.MAX {
+                cur_parent = found
+            } else {
+                if tokens.len() >= max_nodes { break }
+                let decay: u64 = if pos < 20 { 100 - pos } else { 80 }
+                let c = ((span.confidence_milli.to_u64() * decay) / 100).to_u32()
+                let new_idx = tokens.len()
+                tokens.push(tok)
+                parents.push(cur_parent)
+                confs.push(c)
+                cur_parent = new_idx
+                added_any = true
+            }
+        }
+        if added_any {
+            branches_added += 1
+        }
+    }
+
+    DraftTree {
+        tokens
+        parents
+        confidence_milli: confs
+        branch_count: branches_added
+    }
+}
+
+/// 100% Lossless Tree Speculative Verification.
+///
+/// Inputs:
+/// - `tree`: flattened candidate tree (`tokens`, `parents`)
+/// - `root_target_tok`: target model's greedy next token at the current prefix root
+/// - `node_target_next`: target model's greedy next token conditioned on each tree node `i`
+///   (length == `tree.tokens.len()`)
+/// - `prev_kv_len`: KV-cache length prior to verification
+///
+/// Walks from root (`expected = root_target_tok`) down matching tree children until no child
+/// matches, emitting every accepted node token PLUS the exact correction/bonus token at the
+/// final accepted node (or `root_target_tok` if no root child matched).
+pub fn verify_tree_lossless(
+    tree: DraftTree,
+    root_target_tok: u32,
+    node_target_next: [u32],
+    prev_kv_len: u64,
+    mut ctrl: ZapControllerState,
+    entropy_milli: u64,
+) -> TreeVerifyOutcome {
+    let accepted_nodes: Vec<u64> = []
+    let verified: Vec<u32> = []
+    let cur_parent: u64 = std.u64.MAX
+    let expected: u32 = root_target_tok
+    let total_nodes = tree.tokens.len()
+
+    let max_depth = total_nodes
+    for _step in 0..max_depth {
+        let matched_idx: u64 = std.u64.MAX
+        for i in 0..total_nodes {
+            if tree.parents[i] == cur_parent && tree.tokens[i] == expected {
+                matched_idx = i
+                break
+            }
+        }
+        if matched_idx == std.u64.MAX {
+            break
+        }
+        accepted_nodes.push(matched_idx)
+        verified.push(expected)
+        cur_parent = matched_idx
+        if matched_idx < node_target_next.len() {
+            expected = node_target_next[matched_idx]
+        } else {
+            break
+        }
+    }
+
+    // Always append the target model's exact correction or bonus token!
+    verified.push(expected)
+
+    let accepted = accepted_nodes.len()
+    let rollback_len = total_nodes - accepted
+    let emitted = verified.len()
+    let next_kv_len = prev_kv_len + emitted
+    let hint = ctrl.record_step(accepted, total_nodes, entropy_milli)
+
+    TreeVerifyOutcome {
+        accepted_count: accepted
+        rollback_len
+        emitted_count: emitted
+        next_kv_len
+        accepted_node_indices: accepted_nodes
+        verified_tokens: verified
+        escalation_hint: hint
+    }
+}
