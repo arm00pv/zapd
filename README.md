@@ -104,8 +104,13 @@ blood build zapd.cli.main -o dist\zapd.exe
 # Or run the zero-TCP persistent NDJSON pipe worker (lowest-latency stateful engine)
 .\dist\zapd.exe stdio
 
-# 4. Build zero-Unsafe native Windows C-ABI shared library + C header
+# 4. Inspect ANY local GGUF model (including Ollama blobs) & auto-calibrate ZapD roofline
+.\dist\zapd.exe inspect path\to\model.gguf --batch-size 1
+
+# 5. Build zero-Unsafe native Windows C-ABI shared library + C header & link native C11 llama.cpp adapter
 blood build zapd --emit cdylib --emit-header dist\zapd.h -o dist\zapd.dll
+clang -std=c11 -I dist -I c_integration c_integration\test_c_abi.c dist\zapd.lib -o dist\test_c_abi.exe
+.\dist\test_c_abi.exe
 
 # 5. Run Python ctypes bridge + Rust ctxir-core BLAKE3 parity check
 python python\zapd_bridge.py
@@ -143,7 +148,11 @@ python python\zapd_hf_decoder.py --model Qwen/Qwen2.5-1.5B-Instruct --max-new-to
 | `src/engine.blood` | Unified `ZapEngine` (prefix-hash SAM caching + multi-channel drafting) & lossless E2E simulator |
 | `src/server.blood` | Zero-dependency native Blood HTTP/1.1 sidecar (`/zap/*`, `/metrics/prometheus`, live `/ui` dashboard) |
 | `src/ffi.blood` | Memory-safe `@export("zapd_*")` C-ABI for `zapd.dll` + auto-generated `zapd.h` |
-| `src/main.blood` | Native CLI (`bench`, `serve`, `hash`, `version`) |
+| `src/gguf.blood` | Zero-dependency native Blood GGUF v2/v3 header parser & hardware roofline auto-calibrator (`zapd inspect`) |
+| `src/stdio_worker.blood` | Persistent zero-TCP NDJSON pipe worker (`zapd stdio`, `79.9 µs/call` RTT) |
+| `c_integration/zapd_llama_adapter.h` | Drop-in header-only C/C++ adapter for `llama.cpp` linking directly against Blood `zapd.h` + `libzapd` |
+| `c_integration/test_c_abi.c` | Native C11 verification harness compiled & run with Clang on Windows, Linux, and macOS CI |
+| `notebooks/ZapD_Free_GPU_Benchmark.ipynb` | 1-click Google Colab (Free T4 GPU) / Kaggle real GPU wall-clock benchmark notebook |
 | `src/zapd_tests.blood` | 12 unit & `pkg/verify` property tests (950 randomized trials) |
 | `python/zapd_bridge.py` | Zero-dependency Python `ctypes` bridge + Rust `ctxir-core` BLAKE3 parity check |
 | `python/zapd_engine_adapter.py` | Drop-in `ZapDSpecProposer` adapter for vLLM V1 / SGLang Spec V2 / custom serving loops |

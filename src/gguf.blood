@@ -1,0 +1,267 @@
+namespace zapd.gguf
+
+// Zero-dependency native Blood GGUF v2/v3 binary header inspector & ZapD Roofline Auto-Calibrator.
+// Reads ONLY the leading metadata header (never loads multi-GB model weights into RAM) to extract:
+//   - GGUF version, tensor count, KV metadata count
+//   - Model architecture (`general.architecture`), model name (`general.name`), file type
+//   - Context length, layer count, embedding dim, head count
+//   - Auto-calibrated ZapD `ZapConfig` (`min_block_len`, `max_block_len`, `batch_size`) for llama.cpp / Ollama!
+
+@derive(Eq, Show)
+pub struct GgufSummary {
+    pub version: u32
+    pub tensor_count: u64
+    pub kv_count: u64
+    pub architecture: str
+    pub name: str
+    pub file_type: u32
+    pub context_length: u64
+    pub embedding_length: u64
+    pub block_count: u64
+    pub head_count: u64
+    pub file_size_bytes: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct RooflineRecommendation {
+    pub recommended_min_block: u64
+    pub recommended_max_block: u64
+    pub recommended_tree_branches: u64
+    pub estimated_kv_bytes_per_tok: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum GgufError {
+    BadMagic
+    UnsupportedVersion { version: u32 }
+    Truncated
+}
+
+priv fn read_u32_le(data: [u8], mut off: u64) -> u32 fails { GgufError } {
+    if off + 4 > data.len() { fail .Truncated }
+    let b0 = data[off].to_u32()
+    let b1 = data[off + 1].to_u32()
+    let b2 = data[off + 2].to_u32()
+    let b3 = data[off + 3].to_u32()
+    off += 4
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn read_u64_le(data: [u8], mut off: u64) -> u64 fails { GgufError } {
+    if off + 8 > data.len() { fail .Truncated }
+    let lo = read_u32_le(data, mut off)?.to_u64()
+    let hi = read_u32_le(data, mut off)?.to_u64()
+    lo | (hi << 32)
+}
+
+priv fn read_gguf_str(data: [u8], mut off: u64) -> str fails { GgufError } {
+    let slen = read_u64_le(data, mut off)?
+    if slen > 65536 || off + slen > data.len() { fail .Truncated }
+    let s = std.text.from_utf8_lossy(data[off..(off + slen)])
+    off += slen
+    s
+}
+
+priv fn skip_gguf_str(data: [u8], mut off: u64) fails { GgufError } {
+    let slen = read_u64_le(data, mut off)?
+    if off + slen > data.len() { fail .Truncated }
+    off += slen
+}
+
+priv fn scalar_byte_width(vtype: u32) -> u64 {
+    match vtype {
+        0 => 1  // UINT8
+        1 => 1  // INT8
+        2 => 2  // UINT16
+        3 => 2  // INT16
+        4 => 4  // UINT32
+        5 => 4  // INT32
+        6 => 4  // FLOAT32
+        7 => 1  // BOOL
+        10 => 8 // UINT64
+        11 => 8 // INT64
+        12 => 8 // FLOAT64
+        _ => 0
+    }
+}
+
+priv fn skip_gguf_value(data: [u8], mut off: u64, vtype: u32, depth: u64) fails { GgufError } {
+    if depth > 4 { fail .Truncated }
+    let w = scalar_byte_width(vtype)
+    if w > 0 {
+        if off + w > data.len() { fail .Truncated }
+        off += w
+        return
+    }
+    if vtype == 8 {
+        skip_gguf_str(data, mut off)?
+        return
+    }
+    if vtype == 9 {
+        // Array: elem_type (u32), count (u64), elements...
+        let elem_type = read_u32_le(data, mut off)?
+        let count = read_u64_le(data, mut off)?
+        let ew = scalar_byte_width(elem_type)
+        if ew > 0 {
+            if count > 100_000_000 { fail .Truncated }
+            let total = count * ew
+            if off + total > data.len() { fail .Truncated }
+            off += total
+            return
+        }
+        // Guard against huge tokenizer vocab arrays when scanning a prefix buffer.
+        if count > 200_000 { fail .Truncated }
+        for _i in 0..count {
+            skip_gguf_value(data, mut off, elem_type, depth + 1)?
+        }
+        return
+    }
+    fail .Truncated
+}
+
+priv fn read_u64_numeric(data: [u8], mut off: u64, vtype: u32) -> Option<u64> fails { GgufError } {
+    if vtype == 4 || vtype == 5 {
+        return .Some(read_u32_le(data, mut off)?.to_u64())
+    }
+    if vtype == 10 || vtype == 11 {
+        return .Some(read_u64_le(data, mut off)?)
+    }
+    skip_gguf_value(data, mut off, vtype, 0)?
+    .None
+}
+
+/// Parse a GGUF v2/v3 header buffer (e.g. first 64-256 KiB of a `.gguf` file).
+/// Gracefully stops scanning KV pairs if a giant tokenizer array extends past the header buffer,
+/// preserving all architecture/size metadata parsed before it!
+pub fn parse_gguf_header(data: [u8], file_size_bytes: u64) -> GgufSummary fails { GgufError } {
+    if data.len() < 24 { fail .Truncated }
+    if data[0] != 'G' || data[1] != 'G' || data[2] != 'U' || data[3] != 'F' {
+        fail .BadMagic
+    }
+    let off: u64 = 4
+    let version = read_u32_le(data, mut off)?
+    if version < 2 || version > 3 {
+        fail .UnsupportedVersion { version }
+    }
+    let tensor_count = read_u64_le(data, mut off)?
+    let kv_count = read_u64_le(data, mut off)?
+
+    let arch: str = "unknown"
+    let name: str = "unknown"
+    let file_type: u32 = 0
+    let ctx_len: u64 = 0
+    let emb_len: u64 = 0
+    let blk_cnt: u64 = 0
+    let head_cnt: u64 = 0
+
+    let scan_limit = std.num.min(kv_count, 512u64)
+    for _i in 0..scan_limit {
+        let key_res = try read_gguf_str(data, mut off)
+        let .Ok(key) = key_res else { break }
+        let vt_res = try read_u32_le(data, mut off)
+        let .Ok(vtype) = vt_res else { break }
+
+        if key == "general.architecture" && vtype == 8 {
+            let v = try read_gguf_str(data, mut off)
+            if v is .Ok(s) { arch = s } else { break }
+        } else if key == "general.name" && vtype == 8 {
+            let v = try read_gguf_str(data, mut off)
+            if v is .Ok(s) { name = s } else { break }
+        } else if key == "general.file_type" {
+            let v = try read_u64_numeric(data, mut off, vtype)
+            if v is .Ok(opt) {
+                if opt is .Some(n) { file_type = n.to_u32() }
+            } else { break }
+        } else if key.ends_with(".context_length") {
+            let v = try read_u64_numeric(data, mut off, vtype)
+            if v is .Ok(opt) {
+                if opt is .Some(n) { ctx_len = n }
+            } else { break }
+        } else if key.ends_with(".embedding_length") {
+            let v = try read_u64_numeric(data, mut off, vtype)
+            if v is .Ok(opt) {
+                if opt is .Some(n) { emb_len = n }
+            } else { break }
+        } else if key.ends_with(".block_count") {
+            let v = try read_u64_numeric(data, mut off, vtype)
+            if v is .Ok(opt) {
+                if opt is .Some(n) { blk_cnt = n }
+            } else { break }
+        } else if key.ends_with(".attention.head_count") {
+            let v = try read_u64_numeric(data, mut off, vtype)
+            if v is .Ok(opt) {
+                if opt is .Some(n) { head_cnt = n }
+            } else { break }
+        } else {
+            let sk = try skip_gguf_value(data, mut off, vtype, 0)
+            if sk.is_err() { break }
+        }
+    }
+
+    GgufSummary {
+        version
+        tensor_count
+        kv_count
+        architecture: arch
+        name
+        file_type
+        context_length: ctx_len
+        embedding_length: emb_len
+        block_count: blk_cnt
+        head_count: head_cnt
+        file_size_bytes
+    }
+}
+
+/// Auto-calibrate ZapD's speculative decoding profile from a parsed GGUF model's memory footprint
+/// and KV-cache dimensions (larger memory-bandwidth-bound models benefit from wider blocks!).
+pub fn calibrate_roofline(summary: GgufSummary, batch_size: u64) -> RooflineRecommendation {
+    let gb_x10: u64 = summary.file_size_bytes / 100_000_000
+    // Larger weights => higher memory-bandwidth cost per forward pass => wider speculative blocks pay off more!
+    let base_max: u64 = if gb_x10 >= 40 {
+        32
+    } else if gb_x10 >= 15 {
+        24
+    } else {
+        16
+    }
+    let eff_max: u64 = if batch_size <= 1 {
+        base_max
+    } else if batch_size <= 4 {
+        std.num.max(4u64, base_max / 2)
+    } else {
+        std.num.max(2u64, base_max / 4)
+    }
+    let min_b: u64 = if eff_max >= 16 { 2 } else { 1 }
+    let branches: u64 = if batch_size <= 2 { 3 } else { 2 }
+    // Approximate FP16 K+V bytes per token: 2 * layers * embedding_length * 2 bytes (conservative upper bound)
+    let kv_bytes: u64 = if summary.block_count > 0 && summary.embedding_length > 0 {
+        4 * summary.block_count * summary.embedding_length
+    } else {
+        0
+    }
+    RooflineRecommendation {
+        recommended_min_block: min_b
+        recommended_max_block: eff_max
+        recommended_tree_branches: branches
+        estimated_kv_bytes_per_tok: kv_bytes
+    }
+}
+
+priv fn close_fd_quiet(move fd: std.os.Fd) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.close(move fd) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("zapd gguf: close failed")
+    }
+}
+
+/// Inspect a local `.gguf` file (reading only the leading 256 KiB header via `read_at`, zero full-file load).
+pub fn inspect_gguf_file(path: str) -> GgufSummary needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, GgufError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer close_fd_quiet(move fd)
+
+    let total_size = std.sys.Fs.size(fd)?
+    let target_read = std.num.min(total_size, 262_144u64)
+    let buf = std.bytes.Bytes.with_capacity(target_read)
+    let _ = std.sys.Fs.read_at(fd, 0, target_read, mut buf)?
+    parse_gguf_header(buf.view_of(), total_size)?
+}

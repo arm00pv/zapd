@@ -387,7 +387,7 @@ test "verify: property proof of Mode 2 MicroHead bounded weights and exact singl
 test "stdio: persistent NDJSON worker dispatches ingest, propose, commit, metrics, and quit" {
     let eng = zapd.engine.ZapEngine.new(zapd.controller.ZapConfig {})
     let (ok1, r1) = zapd.stdio_worker.dispatch_ndjson_line(mut eng, "{\"op\":\"health\"}")
-    assert ok1 && r1.contains("0.4.0")
+    assert ok1 && r1.contains("0.5.0")
 
     let (ok2, r2) = zapd.stdio_worker.dispatch_ndjson_line(
         mut eng,
@@ -409,4 +409,53 @@ test "stdio: persistent NDJSON worker dispatches ingest, propose, commit, metric
 
     let (ok5, r5) = zapd.stdio_worker.dispatch_ndjson_line(mut eng, "{\"op\":\"quit\"}")
     assert !ok5 && r5.contains("\"bye\":true")
+}
+
+test "gguf: binary GGUF v3 header parser extracts arch/dims and calibrates roofline" {
+    let b = std.bytes.Bytes.new()
+    // Magic "GGUF", version=3, tensor_count=240, kv_count=4
+    b.push_str("GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(240)
+    b.push_u64_le(4)
+
+    // KV 1: general.architecture = "qwen35" (type 8 = string)
+    b.push_u64_le(20)
+    b.push_str("general.architecture")
+    b.push_u32_le(8)
+    b.push_u64_le(6)
+    b.push_str("qwen35")
+
+    // KV 2: general.name = "Qwen3.5-9B" (type 8 = string)
+    b.push_u64_le(12)
+    b.push_str("general.name")
+    b.push_u32_le(8)
+    b.push_u64_le(10)
+    b.push_str("Qwen3.5-9B")
+
+    // KV 3: qwen35.block_count = 36 (type 4 = u32)
+    b.push_u64_le(18)
+    b.push_str("qwen35.block_count")
+    b.push_u32_le(4)
+    b.push_u32_le(36)
+
+    // KV 4: qwen35.embedding_length = 4096 (type 4 = u32)
+    b.push_u64_le(23)
+    b.push_str("qwen35.embedding_length")
+    b.push_u32_le(4)
+    b.push_u32_le(4096)
+
+    let sum = zapd.gguf.parse_gguf_header(b.view_of(), 5_600_000_000)?
+    assert sum.version == 3
+    assert sum.tensor_count == 240
+    assert sum.architecture == "qwen35"
+    assert sum.name == "Qwen3.5-9B"
+    assert sum.block_count == 36
+    assert sum.embedding_length == 4096
+
+    let rec1 = zapd.gguf.calibrate_roofline(sum, 1)
+    assert rec1.recommended_max_block == 32
+    assert rec1.recommended_min_block == 2
+    let rec8 = zapd.gguf.calibrate_roofline(sum, 8)
+    assert rec8.recommended_max_block == 8
 }

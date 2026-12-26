@@ -25,10 +25,11 @@ jobs:
           blood check
           blood lint
           blood test
-          mkdir -p dist/pkg/python dist/pkg/scripts
+          mkdir -p dist/pkg/python dist/pkg/scripts dist/pkg/c_integration
           blood build zapd.cli.main -o dist/pkg/zapd
           blood build zapd --emit cdylib --emit-header dist/pkg/zapd.h -o dist/pkg/libzapd.so
           cp python/*.py dist/pkg/python/
+          cp c_integration/* dist/pkg/c_integration/
           cp scripts/install.sh dist/pkg/scripts/
           cp README.md LICENSE dist/pkg/
           cp dist/pkg/libzapd.so dist/libzapd.so
@@ -59,10 +60,11 @@ jobs:
           blood check
           blood lint
           blood test
-          mkdir -p dist/pkg/python dist/pkg/scripts
+          mkdir -p dist/pkg/python dist/pkg/scripts dist/pkg/c_integration
           blood build zapd.cli.main -o dist/pkg/zapd
           blood build zapd --emit cdylib --emit-header dist/pkg/zapd.h -o dist/pkg/libzapd.dylib
           cp python/*.py dist/pkg/python/
+          cp c_integration/* dist/pkg/c_integration/
           cp scripts/install.sh dist/pkg/scripts/
           cp README.md LICENSE dist/pkg/
           cp dist/pkg/libzapd.dylib dist/libzapd.dylib
@@ -96,10 +98,11 @@ jobs:
           blood check
           blood lint
           blood test
-          New-Item -ItemType Directory -Force -Path dist\pkg\python, dist\pkg\scripts | Out-Null
+          New-Item -ItemType Directory -Force -Path dist\pkg\python, dist\pkg\scripts, dist\pkg\c_integration | Out-Null
           blood build zapd.cli.main -o dist\pkg\zapd.exe
           blood build zapd --emit cdylib --emit-header dist\pkg\zapd.h -o dist\pkg\zapd.dll
           Copy-Item python\*.py dist\pkg\python\
+          Copy-Item c_integration\* dist\pkg\c_integration\
           Copy-Item scripts\*.ps1 dist\pkg\scripts\
           Copy-Item README.md, LICENSE dist\pkg\
           Copy-Item dist\pkg\zapd.dll dist\zapd.dll

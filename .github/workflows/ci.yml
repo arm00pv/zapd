@@ -27,6 +27,8 @@ jobs:
           blood build zapd.cli.main -o dist/zapd
           ./dist/zapd bench
           blood build zapd --emit cdylib --emit-header dist/zapd.h -o dist/libzapd.so
+          clang -std=c11 -I dist -I c_integration c_integration/test_c_abi.c dist/libzapd.so -Wl,-rpath,'$ORIGIN' -o dist/test_c_abi
+          ./dist/test_c_abi
           python3 python/zapd_bridge.py
           python3 python/test_zapd_v02.py
           python3 python/zapd_stdio_client.py
@@ -52,6 +54,8 @@ jobs:
           blood build zapd.cli.main -o dist/zapd
           ./dist/zapd bench
           blood build zapd --emit cdylib --emit-header dist/zapd.h -o dist/libzapd.dylib
+          clang -std=c11 -I dist -I c_integration c_integration/test_c_abi.c dist/libzapd.dylib -Wl,-rpath,@executable_path -o dist/test_c_abi
+          ./dist/test_c_abi
           python3 python/zapd_bridge.py
           python3 python/test_zapd_v02.py
           python3 python/zapd_stdio_client.py
@@ -80,6 +84,8 @@ jobs:
           blood build zapd.cli.main -o dist\zapd.exe
           .\dist\zapd.exe bench
           blood build zapd --emit cdylib --emit-header dist\zapd.h -o dist\zapd.dll
+          clang -std=c11 -I dist -I c_integration c_integration\test_c_abi.c dist\zapd.lib -o dist\test_c_abi.exe
+          .\dist\test_c_abi.exe
           python python\zapd_bridge.py
           python python\test_zapd_v02.py
           python python\zapd_stdio_client.py
