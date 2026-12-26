@@ -445,14 +445,23 @@ pub struct HealedChatRequest {
     pub body_json: str
     pub stable_prefix_hash: str
     pub healed_lines: u64
+    pub tools_canonicalized: u64
     pub system_text_healed: str
     pub ephemeral_text_relocated: str
 }
 
+priv struct CanonToolEntry {
+    sort_name: str
+    canon_json: str
+}
+
 /// Zero-regex live auto-healer for incoming OpenAI-compatible `POST /v1/chat/completions` JSON.
 /// Preserves EVERY top-level request field (`model`, `stream`, `temperature`, `tools`, `options`, etc.)
-/// verbatim while healing `system`/`developer` prompt lines via `PrefixDiffHealer` and relocating
-/// volatile lines (timestamps, step counters, UUIDs, mutating headers) to the tail so KV caches stay warm!
+/// verbatim while:
+///   1. Healing `system`/`developer` prompt lines via `PrefixDiffHealer` and relocating volatile lines
+///      (timestamps, step counters, UUIDs, mutating headers) to the tail so KV caches stay warm.
+///   2. Sorting `tools` arrays by tool name and recursively canonicalizing JSON schema keys so
+///      shuffled MCP tool registrations never bust KV caches!
 pub fn heal_openai_chat_request(
     mut healer: zapd.lint.PrefixDiffHealer,
     raw_json: str,
@@ -463,6 +472,7 @@ pub fn heal_openai_chat_request(
             body_json: raw_json.clone()
             stable_prefix_hash: zapd.ir.blake3_hex(raw_json)
             healed_lines: 0
+            tools_canonicalized: 0
             system_text_healed: ""
             ephemeral_text_relocated: ""
         }
@@ -475,6 +485,7 @@ pub fn heal_openai_chat_request(
     let first_field = true
     let stable_hash = zapd.ir.blake3_hex(b"ctxir:prefix:v1")
     let healed_lines: u64 = 0
+    let tools_canonicalized: u64 = 0
     let healed_sys = ""
     let relocated_eph = ""
     let has_cache_key = false
@@ -542,6 +553,34 @@ pub fn heal_openai_chat_request(
                 out.push_byte('}')
             }
             out.push_byte(']')
+        } else if key == "tools" && f.value.kind()? == .Array {
+            // Canonicalize & deterministically sort OpenAI/MCP tool definitions so shuffled tool order never busts KV cache!
+            let entries: Vec<CanonToolEntry> = []
+            let t_iter = f.value
+            while t_iter.next_elem()? is .Some(tc) {
+                let raw_t = tc.raw()?
+                let tb = std.bytes.Bytes.with_capacity(raw_t.len())
+                tb.push_bytes(raw_t)
+                let raw_str = tb.to_str() ?? "{}"
+                let canon_str = (try zapd.ir.canonicalize_json(raw_str)).ok() ?? raw_str.clone()
+                let sort_name: str = if tc.opt_field("function")? is .Some(fn_c) {
+                    fn_c.str_or("name", canon_str)?
+                } else {
+                    tc.str_or("name", canon_str)?
+                }
+                entries.push(CanonToolEntry { sort_name, canon_json: canon_str })
+            }
+            entries.sort_by { a, b =>
+                let c = a.sort_name.cmp(b.sort_name)
+                if c == .Equal { a.canon_json.cmp(b.canon_json) } else { c }
+            }
+            tools_canonicalized = entries.len()
+            out.push_byte('[')
+            for ti in 0..entries.len() {
+                if ti > 0 { out.push_byte(',') }
+                out.push_str(entries[ti].canon_json)
+            }
+            out.push_byte(']')
         } else {
             let raw_val = f.value.raw()?
             out.push_bytes(raw_val)
@@ -559,7 +598,136 @@ pub fn heal_openai_chat_request(
         body_json: out.to_str() ?? raw_json.clone()
         stable_prefix_hash: stable_hash
         healed_lines
+        tools_canonicalized
         system_text_healed: healed_sys
         ephemeral_text_relocated: relocated_eph
+    }
+}
+
+// ============================================================================
+// Multi-Turn Prefix-Heal & Exact Micro-USD Cost-Savings Simulator
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct SimulationReport {
+    pub turns: u64
+    pub raw_prefix_hits: u64
+    pub healed_prefix_hits: u64
+    pub total_lines_healed: u64
+    pub estimated_prompt_tokens: u64
+    pub raw_cost_micro_usd: u64
+    pub healed_cost_micro_usd: u64
+    pub savings_pct: u64
+    pub locked_prefix_hash: str
+    pub pinned_preview: str
+    pub ephemeral_preview: str
+    pub lint_findings_count: u64
+}
+
+pub fn SimulationReport.to_json(r: SimulationReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"turns\":")
+    out.push_u64(r.turns)
+    out.push_str(",\"raw_prefix_hits\":")
+    out.push_u64(r.raw_prefix_hits)
+    out.push_str(",\"healed_prefix_hits\":")
+    out.push_u64(r.healed_prefix_hits)
+    out.push_str(",\"total_lines_healed\":")
+    out.push_u64(r.total_lines_healed)
+    out.push_str(",\"estimated_prompt_tokens\":")
+    out.push_u64(r.estimated_prompt_tokens)
+    out.push_str(",\"raw_cost_micro_usd\":")
+    out.push_u64(r.raw_cost_micro_usd)
+    out.push_str(",\"healed_cost_micro_usd\":")
+    out.push_u64(r.healed_cost_micro_usd)
+    out.push_str(",\"savings_pct\":")
+    out.push_u64(r.savings_pct)
+    out.push_str(",\"locked_prefix_hash\":")
+    zapd.ir.push_json_str(mut out, r.locked_prefix_hash)
+    out.push_str(",\"pinned_preview\":")
+    zapd.ir.push_json_str(mut out, r.pinned_preview)
+    out.push_str(",\"ephemeral_preview\":")
+    zapd.ir.push_json_str(mut out, r.ephemeral_preview)
+    out.push_str(",\"lint_findings_count\":")
+    out.push_u64(r.lint_findings_count)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+/// Simulate a multi-turn session comparing raw unhealed system prompts vs. `PrefixDiffHealer`,
+/// computing exact KV prefix hit counts and exact micro-USD costs under `pricing`.
+pub fn simulate_session_healing(
+    raw_prompts: [str],
+    pricing: zapd.budget.PricingMicroUsd,
+) -> SimulationReport {
+    let healer = zapd.lint.PrefixDiffHealer.new()
+    let prev_raw_hash = ""
+    let prev_healed_hash = ""
+    let raw_hits: u64 = 0
+    let healed_hits: u64 = 0
+    let total_healed: u64 = 0
+    let raw_cost: u64 = 0
+    let healed_cost: u64 = 0
+    let last_hash = ""
+    let last_pinned = ""
+    let last_eph = ""
+    let est_toks: u64 = 0
+    let lint_count: u64 = 0
+
+    for i in 0..raw_prompts.len() {
+        let p = raw_prompts[i]
+        let tok = zapd.ir.estimate_tokens(p.len())
+        est_toks = tok
+        let r_hash = zapd.ir.blake3_hex(zapd.ir.normalize_text(p))
+        if i == 0 {
+            let lf = zapd.ir.ContextFrame {
+                blocks: [zapd.ir.ContextBlock { id: "sys", stratum: .PinnedPrefix, payload: .Text { text: p.clone() }, cache_breakpoint: true }]
+                memory_ordering: .PreserveOrder
+            }
+            lint_count = zapd.lint.lint_frame(lf).findings.len()
+        }
+        if !prev_raw_hash.is_empty() && prev_raw_hash == r_hash {
+            raw_hits += 1
+            raw_cost += pricing.cost_micro_usd(tok, 0)
+        } else {
+            raw_cost += pricing.cost_micro_usd(0, tok)
+        }
+        prev_raw_hash = r_hash
+
+        let h = healer.heal_system_prompt(p)
+        total_healed += h.healed_line_count
+        let pinned_tok = zapd.ir.estimate_tokens(h.pinned_text.len())
+        let eph_tok = zapd.ir.estimate_tokens(h.ephemeral_text.len())
+        if !prev_healed_hash.is_empty() && prev_healed_hash == h.stable_prefix_hash {
+            healed_hits += 1
+            healed_cost += pricing.cost_micro_usd(pinned_tok, eph_tok)
+        } else {
+            healed_cost += pricing.cost_micro_usd(0, pinned_tok + eph_tok)
+        }
+        prev_healed_hash = h.stable_prefix_hash.clone()
+        last_hash = h.stable_prefix_hash
+        last_pinned = h.pinned_text
+        last_eph = h.ephemeral_text
+    }
+
+    let savings_pct: u64 = if raw_cost > 0 && raw_cost > healed_cost {
+        ((raw_cost - healed_cost) * 100) / raw_cost
+    } else {
+        0
+    }
+
+    SimulationReport {
+        turns: raw_prompts.len()
+        raw_prefix_hits: raw_hits
+        healed_prefix_hits: healed_hits
+        total_lines_healed: total_healed
+        estimated_prompt_tokens: est_toks
+        raw_cost_micro_usd: raw_cost
+        healed_cost_micro_usd: healed_cost
+        savings_pct
+        locked_prefix_hash: last_hash
+        pinned_preview: last_pinned
+        ephemeral_preview: last_eph
+        lint_findings_count: lint_count
     }
 }

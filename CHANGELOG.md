@@ -2,6 +2,13 @@
 
 All notable changes to **ZapD** are documented here.
 
+## [v1.2.0] — 2026-12-26
+- **Automatic MCP `tools` Array Sorting & Schema Key Canonicalization in `zapd proxy` (`src/compile.blood`):**
+  - `heal_openai_chat_request` now automatically sorts incoming OpenAI/MCP `tools` definitions by function name and recursively sorts all nested JSON schema keys so shuffled MCP tool registrations emit byte-identical wire payloads and never bust KV caches.
+- **Interactive Prefill Healer & Micro-USD Cost-Savings Simulator (`POST /ctx/simulate` + `/ui` Playground):**
+  - Added `simulate_session_healing` in `src/compile.blood`, exposed via `POST /ctx/simulate`, `zapd stdio` (`"op":"simulate"`), and an interactive browser playground right inside `http://127.0.0.1:8791/ui` showing live before/after prefix hit rates, relocated lines, lint counts, and exact Anthropic/OpenAI USD savings.
+- **Verification:** **31/31 native Blood tests** (`1,720` `pkg/verify` trials), **`ok: 0 lint findings`**, C11 + C++17 (`6.83x`) + Python lossless + multi-replica HRW failover & `/ctx/simulate` E2E tests passing.
+
 ## [v1.1.0] — 2026-12-26
 - **Drop-In C++17 `llama.cpp` Speculative Plugin (`c_integration/zapd_llama_spec_plugin.hpp`):**
   - Ergonomic RAII `zapd::LlamaSpeculativeEngine` class wrapping Blood `libzapd` for flat-block drafting, multi-branch `DraftTree` verification, exact KV-cache rollback, cross-tokenizer UTF-8 byte spillover, and `ctxir:prefix:v1` BLAKE3 hashing.

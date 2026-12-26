@@ -146,7 +146,7 @@ def main() -> int:
         for _ in range(50):
             try:
                 with urllib.request.urlopen(f"{proxy_url}/health", timeout=1) as r:
-                    if r.status == 200 and "1.1.0" in r.read().decode("utf-8"):
+                    if r.status == 200 and "1.2.0" in r.read().decode("utf-8"):
                         ready = True
                         break
             except Exception:
@@ -214,7 +214,21 @@ def main() -> int:
 
         with urllib.request.urlopen(f"{proxy_url}/ui", timeout=5) as r:
             ui_html = r.read().decode("utf-8")
-        assert "ZapD Unified Console" in ui_html and "HRW Replica Failovers" in ui_html
+        assert "ZapD Unified Console" in ui_html and "HRW Replica Failovers" in ui_html and "/ctx/simulate" in ui_html
+
+        # Phase 5: Live POST /ctx/simulate check
+        sim_body = json.dumps({
+            "pricing": "anthropic",
+            "prompts": [
+                "Static system prompt body.\nCurrent time: 2026-12-26T22:00:01Z\nDirty: 1",
+                "Static system prompt body.\nCurrent time: 2026-12-26T22:00:10Z\nDirty: 2",
+                "Static system prompt body.\nCurrent time: 2026-12-26T22:00:20Z\nDirty: 3",
+            ],
+        }).encode("utf-8")
+        sim_req = urllib.request.Request(f"{proxy_url}/ctx/simulate", data=sim_body, headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(sim_req, timeout=5) as r:
+            sim_res = json.loads(r.read().decode("utf-8"))
+        assert sim_res["raw_prefix_hits"] == 0 and sim_res["healed_prefix_hits"] == 1
 
         print(
             f"[Proxy E2E OK] healed=5/5 | prefix_hits={pstats['prefix_cache_hits']} | "

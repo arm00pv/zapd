@@ -387,7 +387,7 @@ test "verify: property proof of Mode 2 MicroHead bounded weights and exact singl
 test "stdio: persistent NDJSON worker dispatches ingest, propose, commit, metrics, and quit" {
     let eng = zapd.engine.ZapEngine.new(zapd.controller.ZapConfig {})
     let (ok1, r1) = zapd.stdio_worker.dispatch_ndjson_line(mut eng, "{\"op\":\"health\"}")
-    assert ok1 && r1.contains("1.1.0")
+    assert ok1 && r1.contains("1.2.0")
 
     let (ok2, r2) = zapd.stdio_worker.dispatch_ndjson_line(
         mut eng,
@@ -733,4 +733,25 @@ test "verify: property proof of heal_openai_chat_request locking prefix hash and
             false
         }
     }
+}
+
+test "compile: heal_openai_chat_request canonicalizes shuffled MCP tools and /ctx/simulate computes savings" {
+    let healer = zapd.lint.PrefixDiffHealer.new()
+    // Turn 1: tools [write_file, read_file] with unsorted schema keys
+    let req1 = "{\"model\":\"gpt-5\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"parameters\":{\"required\":[\"path\"],\"type\":\"object\"}}},{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"parameters\":{\"type\":\"object\",\"required\":[\"path\"]}}}],\"messages\":[{\"role\":\"system\",\"content\":\"Core rules.\"},{\"role\":\"user\",\"content\":\"Hi\"}]}"
+    // Turn 2: shuffled tools [read_file, write_file] with flipped schema keys -> MUST emit byte-identical JSON!
+    let req2 = "{\"model\":\"gpt-5\",\"tools\":[{\"function\":{\"parameters\":{\"required\":[\"path\"],\"type\":\"object\"},\"name\":\"read_file\"},\"type\":\"function\"},{\"function\":{\"parameters\":{\"type\":\"object\",\"required\":[\"path\"]},\"name\":\"write_file\"},\"type\":\"function\"}],\"messages\":[{\"role\":\"system\",\"content\":\"Core rules.\"},{\"role\":\"user\",\"content\":\"Hi\"}]}"
+
+    let h1 = zapd.compile.heal_openai_chat_request(mut healer, req1)?
+    let h2 = zapd.compile.heal_openai_chat_request(mut healer, req2)?
+    assert h1.tools_canonicalized == 2 && h2.tools_canonicalized == 2
+    assert h1.body_json == h2.body_json
+
+    // Verify /ctx/simulate reports prefix-hit restoration & exact USD savings
+    let eng = zapd.engine.ZapEngine.new(zapd.controller.ZapConfig {})
+    let sim_req = "{\"op\":\"simulate\",\"pricing\":\"anthropic\",\"prompts\":[\"Rule A\\nRule B\\nRule C\\nRule D\\nCurrent time: 2026-12-26T22:00:01Z\\nStep 1 of 3\\nDirty: 1\",\"Rule A\\nRule B\\nRule C\\nRule D\\nCurrent time: 2026-12-26T22:00:10Z\\nStep 2 of 3\\nDirty: 4\",\"Rule A\\nRule B\\nRule C\\nRule D\\nCurrent time: 2026-12-26T22:00:20Z\\nStep 3 of 3\\nDirty: 9\"]}"
+    let (_, sim_resp) = zapd.stdio_worker.dispatch_ndjson_line(mut eng, sim_req)
+    assert sim_resp.contains("\"raw_prefix_hits\":0")
+    assert sim_resp.contains("\"healed_prefix_hits\":1")
+    assert sim_resp.contains("\"lint_findings_count\":")
 }

@@ -20,6 +20,7 @@ namespace zapd.server
 //   POST /ctx/slice               -> Sub-agent prefix-preserving frame slicing
 //   POST /ctx/route               -> EscalationRouter step fused with ZapD EscalationHint
 //   POST /ctx/compile             -> Compile ctxir frame for OpenAI/Anthropic/Gemini/Bedrock/Ollama
+//   POST /ctx/simulate            -> Multi-turn PrefixDiffHealer + exact micro-USD cost-savings simulator
 
 pub struct HttpResponse {
     pub status_code: u16
@@ -243,7 +244,7 @@ priv fn dashboard_html() -> str {
 <body>
 <div class="wrap">
   <h1>ZapD Unified Console</h1>
-  <div class="sub">Prefill Auto-Healing Proxy (ctxir 5-Strata IR) + Block-Parallel Lossless Decoder &middot; Native Blood v1.1.0</div>
+  <div class="sub">Prefill Auto-Healing Proxy (ctxir 5-Strata IR) + Block-Parallel Lossless Decoder &middot; Native Blood v1.2.0</div>
   <div class="lbl" style="margin:0 0 10px;">Decode Engine (Block-Parallel Speculation)</div>
   <div class="grid">
     <div class="card"><div class="lbl">Mean &tau; (tok/pass)</div><div class="val accent" id="tau">1.00x</div></div>
@@ -270,8 +271,36 @@ priv fn dashboard_html() -> str {
     <div class="bar-row"><span style="width:130px;">Online Transition</span><div class="bar-bg"><div class="bar-fg" id="b_tr" style="width:0%"></div></div><span id="c_tr">0</span></div>
     <div class="bar-row"><span style="width:130px;">Mode 2 MicroHead</span><div class="bar-bg"><div class="bar-fg" id="b_mh" style="width:0%"></div></div><span id="c_mh">0</span></div>
   </div>
+  <div class="card" style="margin-top:20px;">
+    <div class="lbl" style="margin-bottom:10px;">Interactive Prefill Cache-Heal &amp; Cost-Savings Simulator (POST /ctx/simulate)</div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+      <textarea id="sim_p1" rows="5" style="width:100%;box-sizing:border-box;background:#0b1120;color:#e2e8f0;border:1px solid rgba(148,163,184,.25);border-radius:8px;padding:10px;font-family:monospace;font-size:.82rem;">You are an expert coding agent.
+Current time: 2026-12-26T22:00:01Z
+Step 1 of 5
+Workspace dirty files: 3
+Always emit canonical JSON tool calls.</textarea>
+      <textarea id="sim_p2" rows="5" style="width:100%;box-sizing:border-box;background:#0b1120;color:#e2e8f0;border:1px solid rgba(148,163,184,.25);border-radius:8px;padding:10px;font-family:monospace;font-size:.82rem;">You are an expert coding agent.
+Current time: 2026-12-26T22:00:18Z
+Step 2 of 5
+Workspace dirty files: 9
+Always emit canonical JSON tool calls.</textarea>
+    </div>
+    <div style="display:flex;align-items:center;gap:12px;margin-top:10px;">
+      <button onclick="runSim()" style="background:linear-gradient(90deg,#38bdf8,#818cf8);color:#090d16;border:none;border-radius:8px;padding:8px 16px;font-weight:700;cursor:pointer;">Heal &amp; Simulate Savings</button>
+      <span id="sim_out" style="font-size:.88rem;color:#34d399;font-family:monospace;">Click to test live zero-regex PrefixDiffHealer + Anthropic Sonnet cost savings</span>
+    </div>
+  </div>
 </div>
 <script>
+async function runSim(){
+  try {
+    const p1 = document.getElementById('sim_p1').value;
+    const p2 = document.getElementById('sim_p2').value;
+    const p3 = p2.replace(/Step 2/g,'Step 3').replace(/:18Z/g,':44Z').replace(/files: 9/g,'files: 14');
+    const r = await (await fetch('/ctx/simulate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompts:[p1,p2,p3],pricing:'anthropic'})})).json();
+    document.getElementById('sim_out').textContent = `Prefix hits: ${r.raw_prefix_hits} -> ${r.healed_prefix_hits}/${r.turns-1} | Healed lines: ${r.total_lines_healed} | Lint findings: ${r.lint_findings_count} | Savings: ${r.savings_pct}% | Hash: ${(r.locked_prefix_hash||'').slice(0,16)}...`;
+  } catch(e) { document.getElementById('sim_out').textContent = 'Error running simulation'; }
+}
 async function tick(){
   try {
     const m = await (await fetch('/metrics')).json();
@@ -305,7 +334,7 @@ tick(); setInterval(tick, 1000);
 /// Separated from socket I/O so it can be unit-tested deterministically with zero network overhead!
 pub fn handle_request(mut eng: zapd.engine.ZapEngine, method: str, path: str, body: str) -> HttpResponse {
     if method == "GET" && path == "/health" {
-        return ok_json("{\"status\":\"ok\",\"engine\":\"zapd-blood\",\"version\":\"1.1.0\"}")
+        return ok_json("{\"status\":\"ok\",\"engine\":\"zapd-blood\",\"version\":\"1.2.0\"}")
     }
     if method == "GET" && path == "/metrics" {
         return ok_json(metrics_json(eng))
@@ -349,6 +378,9 @@ pub fn handle_request(mut eng: zapd.engine.ZapEngine, method: str, path: str, bo
     }
     if method == "POST" && path == "/ctx/compile" {
         return handle_ctx_compile(body)
+    }
+    if method == "POST" && path == "/ctx/simulate" {
+        return handle_ctx_simulate(body)
     }
     err_json(404, "Not Found", "unknown endpoint")
 }
@@ -536,6 +568,32 @@ priv fn handle_ctx_compile(body: str) -> HttpResponse {
         | zapd.ir.IrError.DuplicateBlockId { .. }
         | zapd.ir.IrError.DuplicateToolName { .. }
         | zapd.ir.IrError.InvalidJson { .. } => err_json(400, "Bad Request", "invalid ctxir block")
+    }
+    res
+}
+
+priv fn handle_ctx_simulate(body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let res = try {
+        let prompts: Vec<str> = []
+        if cur.opt_field("prompts")? is .Some(pc) {
+            let iter = pc
+            while iter.next_elem()? is .Some(elem) {
+                prompts.push(elem.as_str()?)
+            }
+        }
+        let price_name = cur.str_or("pricing", "anthropic")?
+        let pricing: zapd.budget.PricingMicroUsd = if price_name == "openai" {
+            zapd.budget.PricingMicroUsd.openai_gpt5()
+        } else if price_name == "local" {
+            zapd.budget.PricingMicroUsd.local_free()
+        } else {
+            zapd.budget.PricingMicroUsd.anthropic_sonnet()
+        }
+        let rep = zapd.compile.simulate_session_healing(prompts, pricing)
+        return ok_json(rep.to_json())
+    } catch {
+        std.json.Bad { .. } => err_json(400, "Bad Request", "invalid ctx/simulate json")
     }
     res
 }
