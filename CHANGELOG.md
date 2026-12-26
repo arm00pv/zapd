@@ -2,6 +2,16 @@
 
 All notable changes to **ZapD** are documented here.
 
+## [v0.9.0] — 2026-12-26
+- **Native Blood Provider Compilers (`src/compile.blood`):**
+  - Compiles `ctxir` 5-Strata `ContextFrame`s into cache-breakpoint-aware wire JSON for **OpenAI** (`prompt_cache_key`), **Anthropic** (`cache_control: {"type":"ephemeral"}`), **Gemini** (`systemInstruction` + `functionDeclarations`), **Bedrock** (`cachePoint: {"type":"default"}`), and **Ollama** (`/v1/chat/completions`).
+  - Added `heal_openai_chat_request` zero-regex live auto-healer preserving every top-level client field verbatim while relocating volatile system lines to the tail.
+- **Zero-Dependency Native Blood Auto-Healing Reverse Proxy (`src/proxy.blood` — `zapd proxy`):**
+  - Sits directly in front of local/LAN OpenAI-compatible engines (Ollama, llama-server, vLLM, SGLang) over `std.sys.Net` with live SSE streaming pass-through, automatic `PrefixDiffHealer` cache healing, BLAKE3 Rendezvous (HRW) replica affinity + failover, `X-ZapD-Prefix-Hash` / `X-ZapD-Healed-Lines` / `X-ZapD-Replica` headers, `/proxy/stats`, and co-hosted `/zap/*`, `/ctx/*`, `/metrics`, and `/ui`.
+  - **Live Ollama Benchmark (`python/zapd_live_proxy_bench.py`, `lfm3:latest`):** Pure-Blood `zapd.exe proxy` dynamically discovered & relocated a custom unknown header (`Workspace dirty files: N`) alongside timestamps & step counters, locking `prefix_hash` across turns and cutting live TTFT **`-63.1%`** (`44,881 ms` → `16,560 ms`, `2.71x` faster prefill) with zero external proxy!
+- **New CLI, HTTP & `stdio` Surfaces:** `zapd proxy`, `zapd compile <provider>`, `POST /ctx/compile`, and `stdio` op `"compile"`.
+- **Verification:** **30/30 native Blood tests** (`1,720` `pkg/verify` trials), **`ok: 0 lint findings`**, Clang C11 + 6/6 Python tests passing.
+
 ## [v0.8.0] — 2026-12-26
 - **Native Blood Cache-Bust Linter & Zero-Regex `PrefixDiffHealer` (`src/lint.blood`):**
   - Statically detects ISO-8601 timestamps, UUIDs, volatile request/session markers, step counters, unordered multi-slice RAG blocks, and missing memory cache breakpoints inside stable `ctxir` strata (zero regexes, $\mathcal{O}(N)$ byte scanner).

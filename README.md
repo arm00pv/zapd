@@ -31,6 +31,7 @@
 Running **Rust `ctxir-proxy` (`v1.18.0`)** + **Native Blood `zapd.exe serve` (`v0.1.0`)** side-by-side in front of local Ollama `lfm3:latest` with deliberately volatile system headers (`Step N of 2 | Timestamp: ...`):
 
 - **Prefill Side (`ctxir-proxy` auto-healing):** Turn 1 TTFT `29,652 ms` → Turn 2 TTFT **`7,184 ms` (`-75.8%` TTFT / `4.13x` faster prefill)**
+- **100% Pure-Blood Auto-Healing Proxy (`zapd proxy` → Ollama `lfm3:latest`, `python/zapd_live_proxy_bench.py`):** Native Blood reverse proxy dynamically discovers & relocates volatile timestamps, step counters, and unknown custom headers (`Workspace dirty files: N`) with zero regexes, locking `X-ZapD-Prefix-Hash` and cutting live streaming TTFT **`-63.1%`** (`44,882 ms` → `16,560 ms`, **`2.71x` faster prefill**) with zero Rust/Python proxy middleware.
 - **Decode Side (Native Blood `ZapD`):** Turn 1 **`3.51x`** (`130` → `37` passes), Turn 2 **`1.69x`** (`150` → `89` passes, $\mathcal{O}(1)$ `SAM cache hits=1`), **`2.23x` aggregate**, **`100% lossless`**
 - **Byte-for-Byte `ctxir` BLAKE3 Parity:** Blood `zapd.dll` and Rust `ctxir-core` emit identical 64-char hex `ctxir:prefix:v1` cumulative prefix hashes (`e61ff4f94cd9f827...`).
 - **In-Process Fast-Path C-ABI Speed:** **`43.0 µs/call`** from Python 3.14 `ctypes` into zero-`Unsafe` Blood `zapd.dll`.

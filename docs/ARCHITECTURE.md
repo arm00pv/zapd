@@ -43,6 +43,7 @@ flowchart TD
 3. **Zero-`Unsafe` Native Execution Surfaces:**
    - **C-ABI Shared Library (`zapd.dll` / `libzapd.so` / `libzapd.dylib` + `zapd.h`):** `37.8 µs/call` fast-path from Python `ctypes` or native C11/C++ (`c_integration/zapd_llama_adapter.h` for `llama.cpp`).
    - **Zero-TCP Persistent Worker (`zapd stdio`):** `55.0 µs/call` stateful NDJSON pipe worker with full warm memory.
-   - **Zero-Dependency HTTP/1.1 Keep-Alive Sidecar (`zapd serve`):** `/zap/*`, `/ctx/lint`, `/ctx/heal`, `/ctx/compact`, `/ctx/slice`, `/ctx/route`, `/metrics`, `/metrics/prometheus`, and live `/ui` dashboard.
+   - **Zero-Dependency Native Blood Auto-Healing Reverse Proxy (`zapd proxy`, `src/proxy.blood` + `src/compile.blood`):** OpenAI-compatible `/v1/chat/completions` live SSE proxy with automatic zero-regex `PrefixDiffHealer`, BLAKE3 HRW multi-replica failover, `X-ZapD-*` headers, and provider compilers for OpenAI, Anthropic, Gemini, Bedrock, and Ollama.
+   - **Zero-Dependency HTTP/1.1 Keep-Alive Sidecar (`zapd serve`):** `/zap/*`, `/ctx/lint`, `/ctx/heal`, `/ctx/compact`, `/ctx/slice`, `/ctx/route`, `/ctx/compile`, `/metrics`, `/metrics/prometheus`, and live `/ui` dashboard.
    - **Native Blood Prefill Tooling (`lint.blood` + `budget.blood`):** Static cache-bust linter (`zapd lint`), zero-regex `PrefixDiffHealer` (`zapd heal`), prefix-safe compaction, sub-agent slicing, and `EscalationRouter` fused directly with ZapD's `EscalationHint`.
    - **GGUF Header Inspector (`zapd inspect`):** Reads only 256 KiB via `pread` to auto-calibrate ZapD's roofline parameters for any local GGUF model.

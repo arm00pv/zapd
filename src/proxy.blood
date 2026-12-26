@@ -1,0 +1,356 @@
+namespace zapd.proxy
+
+// Zero-Dependency Native Blood OpenAI-Compatible HTTP/1.1 Reverse Proxy (`zapd proxy`).
+// Sits directly in front of local/LAN inference engines (Ollama, llama-server, vLLM, SGLang)
+// over `std.sys.Net` — combining:
+//   1. Automatic zero-regex `PrefixDiffHealer` KV-cache healing on `POST /v1/chat/completions`
+//   2. Deterministic BLAKE3 Rendezvous (HRW) affinity routing + failover across multiple replicas
+//   3. Full live SSE streaming & non-streaming forwarding with `X-ZapD-*` diagnostic headers
+//   4. Co-hosted ZapD `/zap/*`, `/ctx/*`, `/metrics`, `/metrics/prometheus`, and `/ui` endpoints!
+
+@derive(Eq, Show)
+pub struct UpstreamEndpoint {
+    pub raw_url: str
+    pub host: str
+    pub ip: std.sys.Ipv4Addr
+    pub port: u16
+}
+
+@derive(Eq, Show)
+pub struct ProxyStats {
+    pub requests_forwarded: u64
+    pub chat_requests_healed: u64
+    pub total_lines_healed: u64
+    pub prefix_cache_hits: u64
+    pub replica_failovers: u64
+    pub last_prefix_hash: str
+}
+
+pub fn ProxyStats.new() -> ProxyStats {
+    ProxyStats {
+        requests_forwarded: 0
+        chat_requests_healed: 0
+        total_lines_healed: 0
+        prefix_cache_hits: 0
+        replica_failovers: 0
+        last_prefix_hash: ""
+    }
+}
+
+/// Parse an upstream URL like `http://127.0.0.1:11434`, `http://localhost:8080`, or `127.0.0.1:11434`.
+pub fn parse_upstream(raw: str) -> Option<UpstreamEndpoint> {
+    let trimmed = raw.trim()
+    let stripped: str = if trimmed.starts_with("http://") {
+        let v: view str = trimmed[7..trimmed.len()]
+        v.to_owned()
+    } else if trimmed.starts_with("https://") {
+        let v: view str = trimmed[8..trimmed.len()]
+        v.to_owned()
+    } else {
+        trimmed.clone()
+    }
+
+    // Strip any trailing path
+    let host_port: str = if (try stripped.find("/")).ok() is .Some(slash) {
+        let v: view str = stripped[0..slash]
+        v.to_owned()
+    } else {
+        stripped
+    }
+
+    let host: str = host_port.clone()
+    let port: u16 = 80
+    if (try host_port.find(":")).ok() is .Some(colon) {
+        let hv: view str = host_port[0..colon]
+        let pv: view str = host_port[(colon + 1)..host_port.len()]
+        host = hv.to_owned()
+        port = (std.num.parse_u64(pv.to_owned()) ?? 80).to_u16()
+    }
+
+    let ip: std.sys.Ipv4Addr = if host == "localhost" || host == "127.0.0.1" {
+        std.sys.Ipv4Addr.LOCALHOST
+    } else {
+        match try std.sys.Ipv4Addr.parse(host) {
+            .Ok(parsed) => parsed
+            .Err(_) => return .None
+        }
+    }
+
+    .Some(UpstreamEndpoint {
+        raw_url: trimmed.clone()
+        host
+        ip
+        port
+    })
+}
+
+priv fn find_upstream_by_url(eps: [UpstreamEndpoint], url: str) -> Option<UpstreamEndpoint> {
+    for i in 0..eps.len() {
+        if eps[i].raw_url == url {
+            return .Some(eps[i].clone())
+        }
+    }
+    .None
+}
+
+/// Inject `X-ZapD-*` telemetry headers right before `\r\n\r\n` of an upstream HTTP response head.
+pub fn inject_diagnostic_headers(
+    raw_head: [u8],
+    prefix_hash: str,
+    healed_lines: u64,
+    replica_label: str,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(raw_head.len() + 192)
+    let split_at: u64 = if raw_head.len() >= 4 {
+        for i in 0..(raw_head.len() - 3) {
+            if raw_head[i] == '\r' && raw_head[i + 1] == '\n' && raw_head[i + 2] == '\r' && raw_head[i + 3] == '\n' {
+                break i
+            }
+        } else {
+            std.u64.MAX
+        }
+    } else {
+        std.u64.MAX
+    }
+
+    if split_at == std.u64.MAX {
+        out.push_bytes(raw_head)
+        return out
+    }
+
+    out.push_bytes(raw_head[0..split_at])
+    out.push_str("\r\nX-ZapD-Prefix-Hash: ")
+    out.push_str(prefix_hash)
+    out.push_str("\r\nX-ZapD-Healed-Lines: ")
+    out.push_u64(healed_lines)
+    out.push_str("\r\nX-ZapD-Replica: ")
+    out.push_str(replica_label)
+    out.push_str("\r\nAccess-Control-Allow-Origin: *")
+    out.push_bytes(raw_head[split_at..raw_head.len()])
+    out
+}
+
+priv struct ForwardRequest {
+    method: str
+    path: str
+    body: str
+    prefix_hash: str
+    healed_lines: u64
+}
+
+/// Forward a single HTTP request to `ep` and stream the complete response (including live SSE chunks)
+/// directly to `client_fd`, injecting `X-ZapD-*` headers into the response head.
+priv fn forward_to_replica(
+    client_fd: std.os.Fd,
+    ep: UpstreamEndpoint,
+    fwd: ForwardRequest,
+) -> bool needs { std.sys.Net, std.sys.Stdio } {
+    let addr = std.sys.SocketAddr.V4 { ip: ep.ip, port: ep.port }
+    let up_fd = match try std.sys.Net.connect(addr, .None) {
+        .Ok(fd) => fd
+        .Err(_) => return false
+    }
+    defer std.sys.Net.close_quiet(move up_fd)
+
+    // Send HTTP/1.1 request with `Connection: close` so upstream cleanly EOFs when response/SSE finishes
+    let req = std.bytes.Bytes.with_capacity(fwd.body.len() + 256)
+    req.push_str(fwd.method)
+    req.push_byte(' ')
+    req.push_str(fwd.path)
+    req.push_str(" HTTP/1.1\r\nHost: ")
+    req.push_str(ep.host)
+    req.push_byte(':')
+    req.push_u64(ep.port.to_u64())
+    req.push_str("\r\nContent-Type: application/json\r\nContent-Length: ")
+    req.push_u64(fwd.body.len())
+    req.push_str("\r\nConnection: close\r\n\r\n")
+    req.push_str(fwd.body)
+
+    std.sys.Net.send(up_fd, req) catch {
+        std.sys.IoError { .. } => return false
+    }
+
+    // Stream upstream response directly back to client_fd (supports both JSON and live SSE!)
+    let chunk = std.bytes.Bytes.with_capacity(8192)
+    let header_buf = std.bytes.Bytes.with_capacity(4096)
+    let headers_forwarded = false
+    let replica_label = "${ep.host}:${ep.port}"
+
+    loop (done: bool = false) {
+        if done { break }
+        chunk.clear()
+        let n = std.sys.Net.recv(up_fd, mut chunk) catch {
+            std.sys.IoError { .. } => break
+        }
+        if n == 0 {
+            if !headers_forwarded && !header_buf.is_empty() {
+                let injected = inject_diagnostic_headers(header_buf.view_of(), fwd.prefix_hash, fwd.healed_lines, replica_label)
+                std.sys.Net.send(client_fd, injected) catch {
+                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("zapd proxy: client closed before final flush")
+                }
+            }
+            break
+        }
+
+        if !headers_forwarded {
+            header_buf.push_bytes(chunk.view_of())
+            let hv = header_buf.view_of()
+            let has_sep = if hv.len() >= 4 {
+                for i in 0..(hv.len() - 3) {
+                    if hv[i] == '\r' && hv[i + 1] == '\n' && hv[i + 2] == '\r' && hv[i + 3] == '\n' {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            if has_sep || header_buf.len() >= 16384 {
+                let injected = inject_diagnostic_headers(hv, fwd.prefix_hash, fwd.healed_lines, replica_label)
+                std.sys.Net.send(client_fd, injected) catch {
+                    std.sys.IoError { .. } => return true
+                }
+                headers_forwarded = true
+                header_buf.clear()
+            }
+        } else {
+            std.sys.Net.send(client_fd, chunk) catch {
+                std.sys.IoError { .. } => return true
+            }
+        }
+        continue(false)
+    }
+    true
+}
+
+/// Start the native Blood OpenAI-compatible Auto-Healing Reverse Proxy (`zapd proxy`).
+/// Serves `/v1/*` by auto-healing prompts via `PrefixDiffHealer` + BLAKE3 HRW replica failover,
+/// AND co-hosts all ZapD `/zap/*`, `/ctx/*`, `/metrics`, `/metrics/prometheus`, and `/ui` endpoints!
+pub fn serve_proxy(
+    port: u16,
+    upstream_urls: [str],
+    batch_size: u64,
+) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let endpoints: Vec<UpstreamEndpoint> = []
+    let url_list: Vec<str> = []
+    for i in 0..upstream_urls.len() {
+        if parse_upstream(upstream_urls[i]) is .Some(ep) {
+            url_list.push(ep.raw_url.clone())
+            endpoints.push(ep)
+        }
+    }
+    if endpoints.is_empty() {
+        if parse_upstream("http://127.0.0.1:11434") is .Some(def_ep) {
+            url_list.push(def_ep.raw_url.clone())
+            endpoints.push(def_ep)
+        }
+    }
+
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+
+    let cfg = zapd.controller.ZapConfig { min_block_len: 2, max_block_len: 32, batch_size }
+    let eng = zapd.engine.ZapEngine.new(cfg)
+    let stats = ProxyStats.new()
+
+    std.sys.Stdio.write_out("ZapD v0.9.0 Auto-Healing Reverse Proxy + Sidecar (Blood Native)\n")?
+    std.sys.Stdio.write_out("  Listen    : http://127.0.0.1:${port}\n")?
+    for i in 0..endpoints.len() {
+        std.sys.Stdio.write_out("  Upstream ${i} : ${endpoints[i].raw_url}\n")?
+    }
+    std.sys.Stdio.write_out("  OpenAI API: http://127.0.0.1:${port}/v1/chat/completions (auto-healed + BLAKE3 HRW)\n")?
+    std.sys.Stdio.write_out("  Dashboard : http://127.0.0.1:${port}/ui\n")?
+
+    loop (served: u64 = 0) {
+        let client_res = try std.sys.Net.accept(listener)
+        match move client_res {
+            .Ok(conn) => {
+                if zapd.server.read_http_request_pub(conn) is .Some(req) {
+                    let method = req.0
+                    let path = req.1
+                    let body = req.2
+
+                    if path == "/proxy/stats" && method == "GET" {
+                        let sb = std.bytes.Bytes.with_capacity(256)
+                        sb.push_str("{\"requests_forwarded\":")
+                        sb.push_u64(stats.requests_forwarded)
+                        sb.push_str(",\"chat_requests_healed\":")
+                        sb.push_u64(stats.chat_requests_healed)
+                        sb.push_str(",\"total_lines_healed\":")
+                        sb.push_u64(stats.total_lines_healed)
+                        sb.push_str(",\"prefix_cache_hits\":")
+                        sb.push_u64(stats.prefix_cache_hits)
+                        sb.push_str(",\"replica_failovers\":")
+                        sb.push_u64(stats.replica_failovers)
+                        sb.push_str(",\"last_prefix_hash\":")
+                        zapd.ir.push_json_str(mut sb, stats.last_prefix_hash)
+                        sb.push_byte('}')
+                        let resp = zapd.server.HttpResponse {
+                            status_code: 200
+                            status_text: "OK"
+                            content_type: "application/json"
+                            body: sb.to_str() ?? "{}"
+                        }
+                        let _ = zapd.server.write_http_response_pub(conn, resp, false)
+                    } else if path.starts_with("/v1/") || path.starts_with("/api/") {
+                        let fwd_body = body.clone()
+                        let p_hash = zapd.ir.blake3_hex(b"ctxir:prefix:v1")
+                        let healed_n: u64 = 0
+
+                        if method == "POST" && path == "/v1/chat/completions" {
+                            if (try zapd.compile.heal_openai_chat_request(mut eng.healer, body)).ok() is .Some(h) {
+                                fwd_body = h.body_json
+                                p_hash = h.stable_prefix_hash
+                                healed_n = h.healed_lines
+                                stats.chat_requests_healed += 1
+                                stats.total_lines_healed += healed_n
+                                if !stats.last_prefix_hash.is_empty() && stats.last_prefix_hash == p_hash {
+                                    stats.prefix_cache_hits += 1
+                                }
+                                stats.last_prefix_hash = p_hash.clone()
+                            }
+                        }
+
+                        // Rank upstreams deterministically by BLAKE3 Rendezvous (HRW) on stable_prefix_hash
+                        let ranked = zapd.ir.rank_replicas_hrw(p_hash, url_list)
+                        let fwd_req = ForwardRequest {
+                            method: method.clone()
+                            path: path.clone()
+                            body: fwd_body
+                            prefix_hash: p_hash
+                            healed_lines: healed_n
+                        }
+                        let forwarded = for ri in 0..ranked.len() {
+                            if find_upstream_by_url(endpoints, ranked[ri]) is .Some(ep) {
+                                if forward_to_replica(conn, ep, fwd_req) {
+                                    stats.requests_forwarded += 1
+                                    if ri > 0 { stats.replica_failovers += 1 }
+                                    break true
+                                }
+                            }
+                        } else {
+                            false
+                        }
+                        if !forwarded {
+                            let err = zapd.server.HttpResponse {
+                                status_code: 502
+                                status_text: "Bad Gateway"
+                                content_type: "application/json"
+                                body: "{\"error\":\"all upstream replicas unreachable\"}"
+                            }
+                            let _ = zapd.server.write_http_response_pub(conn, err, false)
+                        }
+                    } else {
+                        let resp = zapd.server.handle_request(mut eng, method, path, body)
+                        let _ = zapd.server.write_http_response_pub(conn, resp, false)
+                    }
+                }
+                std.sys.Net.close_quiet(move conn)
+                continue(served + 1)
+            }
+            .Err(_) => break
+        }
+    }
+}

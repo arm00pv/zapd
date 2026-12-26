@@ -387,7 +387,7 @@ test "verify: property proof of Mode 2 MicroHead bounded weights and exact singl
 test "stdio: persistent NDJSON worker dispatches ingest, propose, commit, metrics, and quit" {
     let eng = zapd.engine.ZapEngine.new(zapd.controller.ZapConfig {})
     let (ok1, r1) = zapd.stdio_worker.dispatch_ndjson_line(mut eng, "{\"op\":\"health\"}")
-    assert ok1 && r1.contains("0.8.0")
+    assert ok1 && r1.contains("0.9.0")
 
     let (ok2, r2) = zapd.stdio_worker.dispatch_ndjson_line(
         mut eng,
@@ -649,5 +649,88 @@ test "verify: property proof of compact_frame preserving PinnedPrefix hash and m
             if ordered[k].stratum.rank() < ordered[k - 1].stratum.rank() { return false }
         }
         true
+    }
+}
+
+test "compile: compiles ContextFrame for OpenAI, Anthropic, Gemini, Bedrock, and Ollama" {
+    let f = zapd.ir.ContextFrame.new()
+    f.push_block(zapd.ir.ContextBlock.pinned_prefix("sys", "You are a systems architect.")?)?
+    let t = zapd.ir.ToolDef.new("read_file", "Read a file", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}")?
+    f.push_block(zapd.ir.ContextBlock.tool_set("tools", [t])?)?
+    f.push_block(zapd.ir.ContextBlock.turn("u1", .User, "Inspect src/ir.blood.", .None, .None)?)?
+    f.push_block(zapd.ir.ContextBlock.ephemeral("clk", "ts=2026-12-26T22:00:00Z")?)?
+
+    let oai = zapd.compile.compile_frame(f, .OpenAI, zapd.compile.CompileOptions { model: "gpt-5" })
+    assert oai.endpoint_path == "/v1/chat/completions"
+    assert oai.body_json.contains("\"prompt_cache_key\":\"ctxir:")
+    assert oai.body_json.contains("\"read_file\"")
+
+    let ant = zapd.compile.compile_frame(f, .Anthropic, zapd.compile.CompileOptions { model: "claude-sonnet-4" })
+    assert ant.endpoint_path == "/v1/messages"
+    assert ant.cache_breakpoints_emitted >= 2
+    assert ant.body_json.contains("\"cache_control\":{\"type\":\"ephemeral\"}")
+
+    let gem = zapd.compile.compile_frame(f, .Gemini, zapd.compile.CompileOptions { model: "gemini-2.5-pro" })
+    assert gem.endpoint_path == "/v1beta/models/gemini-2.5-pro:generateContent"
+    assert gem.body_json.contains("\"systemInstruction\"")
+    assert gem.body_json.contains("\"functionDeclarations\"")
+
+    let bed = zapd.compile.compile_frame(f, .Bedrock, zapd.compile.CompileOptions { model: "anthropic.claude-v2" })
+    assert bed.endpoint_path == "/model/anthropic.claude-v2/converse"
+    assert bed.body_json.contains("\"cachePoint\":{\"type\":\"default\"}")
+
+    let eng = zapd.engine.ZapEngine.new(zapd.controller.ZapConfig {})
+    let (_, cmp_resp) = zapd.stdio_worker.dispatch_ndjson_line(
+        mut eng,
+        "{\"op\":\"compile\",\"provider\":\"anthropic\",\"model\":\"claude-sonnet-4\",\"pinned_prefix\":\"Rules\",\"turn\":\"Hi\"}",
+    )
+    assert cmp_resp.contains("\"provider\":\"anthropic\"") && cmp_resp.contains("cache_control")
+}
+
+test "proxy: heal_openai_chat_request locks prefix hash and inject_diagnostic_headers preserves HTTP framing" {
+    let healer = zapd.lint.PrefixDiffHealer.new()
+    let req1 = "{\"model\":\"lfm3:latest\",\"temperature\":0,\"messages\":[{\"role\":\"system\",\"content\":\"Core instructions.\\nStep 1 of 3\\nCurrent time: 2026-12-26T22:00:00Z\"},{\"role\":\"user\",\"content\":\"Hello\"}]}"
+    let req2 = "{\"model\":\"lfm3:latest\",\"temperature\":0,\"messages\":[{\"role\":\"system\",\"content\":\"Core instructions.\\nStep 2 of 3\\nCurrent time: 2026-12-26T22:01:00Z\"},{\"role\":\"user\",\"content\":\"Follow up\"}]}"
+
+    let h1 = zapd.compile.heal_openai_chat_request(mut healer, req1)?
+    let h2 = zapd.compile.heal_openai_chat_request(mut healer, req2)?
+    assert h1.healed_lines == 2 && h2.healed_lines == 2
+    assert h1.stable_prefix_hash == h2.stable_prefix_hash
+    assert h2.body_json.contains("\"temperature\":0")
+    assert h2.body_json.contains("[Runtime Context]")
+    assert h2.body_json.contains("\"prompt_cache_key\":\"ctxir:")
+
+    // Verify upstream URL parser and diagnostic header injector
+    let ep = zapd.proxy.parse_upstream("http://127.0.0.1:11434")
+    assert ep is .Some(u) && u.port == 11434 && u.host == "127.0.0.1"
+
+    let raw_http = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}")
+    let injected = zapd.proxy.inject_diagnostic_headers(raw_http.view_of(), h2.stable_prefix_hash, 2, "127.0.0.1:11434")
+    let inj_str = injected.to_str() ?? ""
+    assert inj_str.contains("X-ZapD-Prefix-Hash: ${h2.stable_prefix_hash}")
+    assert inj_str.contains("X-ZapD-Healed-Lines: 2")
+    assert inj_str.contains("\r\n\r\n{\"ok\":true}")
+}
+
+test "verify: property proof of heal_openai_chat_request locking prefix hash and emitting valid JSON" {
+    verify.property(seed: 2050, trials: 100) { mut t =>
+        let healer = zapd.lint.PrefixDiffHealer.new()
+        let a = t.uint_span(1, 5000)
+        let b = a + t.uint_span(1, 500)
+        let c = b + t.uint_span(1, 500)
+        let r1 = "{\"model\":\"lfm3\",\"messages\":[{\"role\":\"system\",\"content\":\"Pinned rule\\nRun=${a}\\nStable line\"},{\"role\":\"user\",\"content\":\"q1\"}]}"
+        let r2 = "{\"model\":\"lfm3\",\"messages\":[{\"role\":\"system\",\"content\":\"Pinned rule\\nRun=${b}\\nStable line\"},{\"role\":\"user\",\"content\":\"q2\"}]}"
+        let r3 = "{\"model\":\"lfm3\",\"messages\":[{\"role\":\"system\",\"content\":\"Pinned rule\\nRun=${c}\\nStable line\"},{\"role\":\"user\",\"content\":\"q3\"}]}"
+        let _ = (try zapd.compile.heal_openai_chat_request(mut healer, r1)).ok()
+        let h2 = (try zapd.compile.heal_openai_chat_request(mut healer, r2)).ok()
+        let h3 = (try zapd.compile.heal_openai_chat_request(mut healer, r3)).ok()
+        if h2 is .Some(x2) && h3 is .Some(x3) {
+            if x2.stable_prefix_hash != x3.stable_prefix_hash { return false }
+            let cur = std.json.Cursor.new(x3.body_json)
+            let valid = (try cur.kind()).ok()
+            valid is .Some(.Object)
+        } else {
+            false
+        }
     }
 }

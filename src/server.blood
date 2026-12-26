@@ -17,6 +17,9 @@ namespace zapd.server
 //   POST /ctx/lint                -> Statically lint a ctxir frame for cache-busting patterns
 //   POST /ctx/heal                -> Zero-regex stateful PrefixDiffHealer on raw system prompt
 //   POST /ctx/compact             -> Prefix-cache-safe token-budget compaction
+//   POST /ctx/slice               -> Sub-agent prefix-preserving frame slicing
+//   POST /ctx/route               -> EscalationRouter step fused with ZapD EscalationHint
+//   POST /ctx/compile             -> Compile ctxir frame for OpenAI/Anthropic/Gemini/Bedrock/Ollama
 
 pub struct HttpResponse {
     pub status_code: u16
@@ -208,7 +211,7 @@ priv fn dashboard_html() -> str {
 <body>
 <div class="wrap">
   <h1>ZapD Sidecar</h1>
-  <div class="sub">Universal Block-Parallel Speculative Decoder + ctxir 5-Strata IR &middot; Native Blood v0.8.0</div>
+  <div class="sub">Universal Block-Parallel Speculative Decoder + ctxir 5-Strata IR &middot; Native Blood v0.9.0</div>
   <div class="grid">
     <div class="card"><div class="lbl">Mean &tau; (tok/pass)</div><div class="val accent" id="tau">1.00x</div></div>
     <div class="card"><div class="lbl">Accept Rate</div><div class="val" id="acc">0%</div></div>
@@ -253,7 +256,7 @@ tick(); setInterval(tick, 1000);
 /// Separated from socket I/O so it can be unit-tested deterministically with zero network overhead!
 pub fn handle_request(mut eng: zapd.engine.ZapEngine, method: str, path: str, body: str) -> HttpResponse {
     if method == "GET" && path == "/health" {
-        return ok_json("{\"status\":\"ok\",\"engine\":\"zapd-blood\",\"version\":\"0.8.0\"}")
+        return ok_json("{\"status\":\"ok\",\"engine\":\"zapd-blood\",\"version\":\"0.9.0\"}")
     }
     if method == "GET" && path == "/metrics" {
         return ok_json(metrics_json(eng))
@@ -294,6 +297,9 @@ pub fn handle_request(mut eng: zapd.engine.ZapEngine, method: str, path: str, bo
     }
     if method == "POST" && path == "/ctx/route" {
         return handle_ctx_route(mut eng, body)
+    }
+    if method == "POST" && path == "/ctx/compile" {
+        return handle_ctx_compile(body)
     }
     err_json(404, "Not Found", "unknown endpoint")
 }
@@ -454,6 +460,33 @@ priv fn handle_ctx_route(mut eng: zapd.engine.ZapEngine, body: str) -> HttpRespo
         return ok_json(dec.to_json())
     } catch {
         std.json.Bad { .. } => err_json(400, "Bad Request", "invalid ctx/route json")
+    }
+    res
+}
+
+priv fn handle_ctx_compile(body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let res = try {
+        let f = parse_frame_from_json(cur)?
+        let prov_name = cur.str_or("provider", "openai")?
+        let model = cur.str_or("model", "gpt-5")?
+        let stream = cur.bool_or("stream", false)?
+        let max_tok: Option<u64> = if cur.opt_field("max_tokens")? is .Some(mc) {
+            .Some(mc.as_u64()?)
+        } else {
+            .None
+        }
+        let prov = zapd.compile.parse_provider(prov_name)
+        let opts = zapd.compile.CompileOptions { model, max_tokens: max_tok, stream, prompt_cache_key: .None }
+        let compiled = zapd.compile.compile_frame(f, prov, opts)
+        return ok_json(compiled.to_json())
+    } catch {
+        std.json.Bad { .. } => err_json(400, "Bad Request", "invalid ctx/compile json")
+        zapd.ir.IrError.EmptyBlockId
+        | zapd.ir.IrError.EmptyToolName
+        | zapd.ir.IrError.DuplicateBlockId { .. }
+        | zapd.ir.IrError.DuplicateToolName { .. }
+        | zapd.ir.IrError.InvalidJson { .. } => err_json(400, "Bad Request", "invalid ctxir block")
     }
     res
 }
@@ -732,6 +765,14 @@ priv fn write_http_response(fd: std.os.Fd, resp: HttpResponse, keep_alive: bool)
         }
     }
     true
+}
+
+pub fn read_http_request_pub(fd: std.os.Fd) -> Option<(str, str, str, bool)> needs { std.sys.Net } {
+    read_http_request(fd)
+}
+
+pub fn write_http_response_pub(fd: std.os.Fd, resp: HttpResponse, keep_alive: bool) -> bool needs { std.sys.Net, std.sys.Stdio } {
+    write_http_response(fd, resp, keep_alive)
 }
 
 /// Start the blocking native Blood HTTP/1.1 ZapD sidecar on `127.0.0.1:<port>` with HTTP/1.1 Keep-Alive.

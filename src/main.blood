@@ -47,7 +47,7 @@ priv fn read_text_file(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fai
 
 priv fn run_bench(as_json: bool) needs { std.sys.Stdio } fails { std.sys.IoError, zapd.ir.IrError } {
     if !as_json {
-        print_line("ZapD v0.8.0 (Blood Native) -- Universal Block-Parallel Decoder + ctxir 5-Strata IR")?
+        print_line("ZapD v0.9.0 (Blood Native) -- Universal Block-Parallel Decoder + ctxir 5-Strata IR")?
         print_line("==================================================================================")?
     }
 
@@ -121,7 +121,7 @@ priv fn run_bench(as_json: bool) needs { std.sys.Stdio } fails { std.sys.IoError
 
     if as_json {
         let out = std.bytes.Bytes.with_capacity(512)
-        out.push_str("{\"version\":\"0.8.0\",\"stable_prefix_hash\":")
+        out.push_str("{\"version\":\"0.9.0\",\"stable_prefix_hash\":")
         zapd.ir.push_json_str(mut out, h1)
         out.push_str(",\"prefix_reuse_pct\":")
         out.push_u64(hit_pct)
@@ -170,7 +170,56 @@ pub fn main() -> u8 {
         let as_json = has_flag(args, "--json")
         let res = try {
             if cmd == "version" || cmd == "--version" {
-                print_line("zapd 0.8.0 (Blood native universal block-parallel speculative decoder + ctxir IR)")?
+                print_line("zapd 0.9.0 (Blood native universal block-parallel speculative decoder + ctxir IR + auto-healing proxy)")?
+            } else if cmd == "proxy" {
+                let port: u16 = 8791
+                let batch_size: u64 = 1
+                let upstreams: Vec<str> = []
+                let i: u64 = 1
+                while i < args.len() {
+                    if args[i] == "--port" && i + 1 < args.len() {
+                        port = (std.num.parse_u64(args[i + 1]) ?? 8791).to_u16()
+                        i += 2
+                    } else if args[i] == "--upstream" && i + 1 < args.len() {
+                        upstreams.push(args[i + 1].clone())
+                        i += 2
+                    } else if args[i] == "--batch-size" && i + 1 < args.len() {
+                        batch_size = std.num.parse_u64(args[i + 1]) ?? 1
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+                if upstreams.is_empty() {
+                    upstreams.push("http://127.0.0.1:11434")
+                }
+                zapd.proxy.serve_proxy(port, upstreams, batch_size)?
+            } else if cmd == "compile" {
+                let provider_str = if args.len() > 1 { args[1].clone() } else { "openai" }
+                let model = "gpt-5"
+                let sys_text = "You are a systems engineer."
+                let user_text = "Summarize the architecture."
+                let i: u64 = 2
+                while i < args.len() {
+                    if args[i] == "--model" && i + 1 < args.len() {
+                        model = args[i + 1].clone()
+                        i += 2
+                    } else if args[i] == "--system" && i + 1 < args.len() {
+                        sys_text = args[i + 1].clone()
+                        i += 2
+                    } else if args[i] == "--user" && i + 1 < args.len() {
+                        user_text = args[i + 1].clone()
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+                let f = zapd.ir.ContextFrame.new()
+                f.push_block(zapd.ir.ContextBlock.pinned_prefix("sys", sys_text)?)?
+                f.push_block(zapd.ir.ContextBlock.turn("u1", .User, user_text, .None, .None)?)?
+                let prov = zapd.compile.parse_provider(provider_str)
+                let compiled = zapd.compile.compile_frame(f, prov, zapd.compile.CompileOptions { model })
+                print_line(compiled.to_json())?
             } else if cmd == "lint" {
                 if args.len() < 2 {
                     print_line("usage: zapd lint <prompt-file> [--json]  |  zapd lint --text <prompt> [--json]")?

@@ -1,0 +1,565 @@
+namespace zapd.compile
+
+// Native Blood Provider Compilers for ctxir 5-Strata ContextFrames + Legacy OpenAI Chat Auto-Healer.
+// Compiles any ContextFrame into cache-breakpoint-aware provider wire JSON for:
+//   - OpenAI (/v1/chat/completions) with deterministic `prompt_cache_key`
+//   - Anthropic (/v1/messages) with `cache_control: {"type":"ephemeral"}`
+//   - Gemini (/v1beta/models/<model>:generateContent) with `systemInstruction`
+//   - Bedrock (/model/<model>/converse) with `cachePoint: {"type":"default"}`
+//   - Ollama (/v1/chat/completions) OpenAI-compatible wire format
+// Plus zero-regex `heal_openai_chat_request` for live reverse-proxy cache healing!
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Provider {
+    OpenAI
+    Anthropic
+    Gemini
+    Bedrock
+    Ollama
+}
+
+pub fn Provider.as_str(p: Provider) -> str {
+    match p {
+        .OpenAI => "openai"
+        .Anthropic => "anthropic"
+        .Gemini => "gemini"
+        .Bedrock => "bedrock"
+        .Ollama => "ollama"
+    }
+}
+
+pub fn parse_provider(name: str) -> Provider {
+    if name == "anthropic" || name == "claude" {
+        .Anthropic
+    } else if name == "gemini" || name == "google" {
+        .Gemini
+    } else if name == "bedrock" || name == "aws" {
+        .Bedrock
+    } else if name == "ollama" || name == "local" {
+        .Ollama
+    } else {
+        .OpenAI
+    }
+}
+
+@derive(Eq, Show)
+pub struct CompileOptions {
+    pub model: str
+    pub max_tokens: Option<u64> = .None
+    pub stream: bool = false
+    pub prompt_cache_key: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct CompiledRequest {
+    pub provider: Provider
+    pub endpoint_path: str
+    pub body_json: str
+    pub stable_prefix_hash: str
+    pub cache_breakpoints_emitted: u64
+    pub message_count: u64
+}
+
+pub fn CompiledRequest.to_json(c: CompiledRequest) -> str {
+    let out = std.bytes.Bytes.with_capacity(c.body_json.len() + 192)
+    out.push_str("{\"provider\":")
+    zapd.ir.push_json_str(mut out, c.provider.as_str())
+    out.push_str(",\"endpoint_path\":")
+    zapd.ir.push_json_str(mut out, c.endpoint_path)
+    out.push_str(",\"stable_prefix_hash\":")
+    zapd.ir.push_json_str(mut out, c.stable_prefix_hash)
+    out.push_str(",\"cache_breakpoints_emitted\":")
+    out.push_u64(c.cache_breakpoints_emitted)
+    out.push_str(",\"message_count\":")
+    out.push_u64(c.message_count)
+    out.push_str(",\"payload\":")
+    out.push_str(c.body_json)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+priv fn short_prefix_key(hash: str) -> str {
+    let raw = std.bytes.of_str(hash)
+    let v = raw.view_of()
+    let n = std.num.min(v.len(), 32u64)
+    let buf = std.bytes.Bytes.with_capacity(n + 6)
+    buf.push_str("ctxir:")
+    buf.push_bytes(v[0..n])
+    buf.to_str() ?? "ctxir:default"
+}
+
+priv fn compile_openai_or_ollama(frame: zapd.ir.ContextFrame, provider: Provider, opts: CompileOptions) -> CompiledRequest {
+    let ordered = frame.ordered_blocks()
+    let stable_hash = frame.stable_prefix_hash()
+    let out = std.bytes.Bytes.with_capacity(512)
+
+    out.push_str("{\"model\":")
+    zapd.ir.push_json_str(mut out, opts.model)
+    out.push_str(",\"messages\":[")
+
+    let msg_count: u64 = 0
+    let tools_collected: Vec<zapd.ir.ToolDef> = []
+
+    for i in 0..ordered.len() {
+        let b = ordered[i]
+        match b.payload {
+            .Tools { tools } => {
+                for ti in 0..tools.len() {
+                    tools_collected.push(tools[ti].clone())
+                }
+            }
+            .Text { text } => {
+                if msg_count > 0 { out.push_byte(',') }
+                let role_str = if b.stratum == .Ephemeral { "user" } else { "system" }
+                out.push_str("{\"role\":")
+                zapd.ir.push_json_str(mut out, role_str)
+                out.push_str(",\"content\":")
+                zapd.ir.push_json_str(mut out, text)
+                out.push_byte('}')
+                msg_count += 1
+            }
+            .Memory { content, .. } => {
+                if msg_count > 0 { out.push_byte(',') }
+                out.push_str("{\"role\":\"system\",\"content\":")
+                zapd.ir.push_json_str(mut out, content)
+                out.push_byte('}')
+                msg_count += 1
+            }
+            .Message { role, content, tool_call_id, name } => {
+                if msg_count > 0 { out.push_byte(',') }
+                out.push_str("{\"role\":")
+                zapd.ir.push_json_str(mut out, role.as_str())
+                out.push_str(",\"content\":")
+                zapd.ir.push_json_str(mut out, content)
+                if tool_call_id is .Some(tcid) {
+                    out.push_str(",\"tool_call_id\":")
+                    zapd.ir.push_json_str(mut out, tcid)
+                }
+                if name is .Some(nm) {
+                    out.push_str(",\"name\":")
+                    zapd.ir.push_json_str(mut out, nm)
+                }
+                out.push_byte('}')
+                msg_count += 1
+            }
+        }
+    }
+    out.push_byte(']')
+
+    if !tools_collected.is_empty() {
+        tools_collected.sort_by { a, b => a.name.cmp(b.name) }
+        out.push_str(",\"tools\":[")
+        for i in 0..tools_collected.len() {
+            if i > 0 { out.push_byte(',') }
+            let t = tools_collected[i]
+            out.push_str("{\"type\":\"function\",\"function\":{\"name\":")
+            zapd.ir.push_json_str(mut out, t.name)
+            out.push_str(",\"description\":")
+            zapd.ir.push_json_str(mut out, t.description)
+            out.push_str(",\"parameters\":")
+            out.push_str(t.input_schema_json)
+            out.push_str("}}")
+        }
+        out.push_byte(']')
+    }
+
+    if opts.max_tokens is .Some(mt) {
+        out.push_str(",\"max_tokens\":")
+        out.push_u64(mt)
+    }
+    if opts.stream {
+        out.push_str(",\"stream\":true")
+    }
+    if provider == .OpenAI {
+        let pkey = match opts.prompt_cache_key {
+            .Some(k) => k.clone()
+            .None => short_prefix_key(stable_hash)
+        }
+        out.push_str(",\"prompt_cache_key\":")
+        zapd.ir.push_json_str(mut out, pkey)
+    }
+    out.push_byte('}')
+
+    CompiledRequest {
+        provider
+        endpoint_path: "/v1/chat/completions"
+        body_json: out.to_str() ?? "{}"
+        stable_prefix_hash: stable_hash
+        cache_breakpoints_emitted: if provider == .OpenAI { 1 } else { 0 }
+        message_count: msg_count
+    }
+}
+
+priv fn compile_anthropic(frame: zapd.ir.ContextFrame, opts: CompileOptions) -> CompiledRequest {
+    let ordered = frame.ordered_blocks()
+    let stable_hash = frame.stable_prefix_hash()
+    let out = std.bytes.Bytes.with_capacity(512)
+    let breakpoints: u64 = 0
+    let msg_count: u64 = 0
+
+    let sys_blocks: Vec<zapd.ir.ContextBlock> = []
+    let tools_collected: Vec<zapd.ir.ToolDef> = []
+    let msg_blocks: Vec<zapd.ir.ContextBlock> = []
+
+    for i in 0..ordered.len() {
+        let b = ordered[i]
+        match b.stratum {
+            .PinnedPrefix | .MemorySlice => sys_blocks.push(b.clone())
+            .ToolSet => {
+                if b.payload is .Tools { tools } {
+                    for ti in 0..tools.len() {
+                        tools_collected.push(tools[ti].clone())
+                    }
+                }
+            }
+            .Turn | .Ephemeral => msg_blocks.push(b.clone())
+        }
+    }
+
+    out.push_str("{\"model\":")
+    zapd.ir.push_json_str(mut out, opts.model)
+    out.push_str(",\"max_tokens\":")
+    out.push_u64(opts.max_tokens ?? 1024)
+
+    if !sys_blocks.is_empty() {
+        out.push_str(",\"system\":[")
+        for i in 0..sys_blocks.len() {
+            if i > 0 { out.push_byte(',') }
+            let sb = sys_blocks[i]
+            out.push_str("{\"type\":\"text\",\"text\":")
+            zapd.ir.push_json_str(mut out, sb.draft_text())
+            if sb.cache_breakpoint || i + 1 == sys_blocks.len() {
+                out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}")
+                breakpoints += 1
+            }
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+
+    if !tools_collected.is_empty() {
+        tools_collected.sort_by { a, b => a.name.cmp(b.name) }
+        out.push_str(",\"tools\":[")
+        for i in 0..tools_collected.len() {
+            if i > 0 { out.push_byte(',') }
+            let t = tools_collected[i]
+            out.push_str("{\"name\":")
+            zapd.ir.push_json_str(mut out, t.name)
+            out.push_str(",\"description\":")
+            zapd.ir.push_json_str(mut out, t.description)
+            out.push_str(",\"input_schema\":")
+            out.push_str(t.input_schema_json)
+            if i + 1 == tools_collected.len() {
+                out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}")
+                breakpoints += 1
+            }
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+
+    out.push_str(",\"messages\":[")
+    for i in 0..msg_blocks.len() {
+        if i > 0 { out.push_byte(',') }
+        let mb = msg_blocks[i]
+        let role_str = match mb.payload {
+            .Message { role, .. } => if role == .Assistant { "assistant" } else { "user" }
+            _ => "user"
+        }
+        out.push_str("{\"role\":")
+        zapd.ir.push_json_str(mut out, role_str)
+        out.push_str(",\"content\":")
+        zapd.ir.push_json_str(mut out, mb.draft_text())
+        out.push_byte('}')
+        msg_count += 1
+    }
+    out.push_byte(']')
+    if opts.stream { out.push_str(",\"stream\":true") }
+    out.push_byte('}')
+
+    CompiledRequest {
+        provider: .Anthropic
+        endpoint_path: "/v1/messages"
+        body_json: out.to_str() ?? "{}"
+        stable_prefix_hash: stable_hash
+        cache_breakpoints_emitted: breakpoints
+        message_count: msg_count
+    }
+}
+
+priv fn compile_gemini(frame: zapd.ir.ContextFrame, opts: CompileOptions) -> CompiledRequest {
+    let ordered = frame.ordered_blocks()
+    let stable_hash = frame.stable_prefix_hash()
+    let out = std.bytes.Bytes.with_capacity(512)
+    let sys_parts: Vec<str> = []
+    let turn_blocks: Vec<zapd.ir.ContextBlock> = []
+    let tools_collected: Vec<zapd.ir.ToolDef> = []
+
+    for i in 0..ordered.len() {
+        let b = ordered[i]
+        match b.stratum {
+            .PinnedPrefix | .MemorySlice => sys_parts.push(b.draft_text())
+            .ToolSet => {
+                if b.payload is .Tools { tools } {
+                    for ti in 0..tools.len() { tools_collected.push(tools[ti].clone()) }
+                }
+            }
+            .Turn | .Ephemeral => turn_blocks.push(b.clone())
+        }
+    }
+
+    out.push_byte('{')
+    let wrote_field = false
+    if !sys_parts.is_empty() {
+        out.push_str("\"systemInstruction\":{\"parts\":[")
+        for i in 0..sys_parts.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str("{\"text\":")
+            zapd.ir.push_json_str(mut out, sys_parts[i])
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+        wrote_field = true
+    }
+
+    if wrote_field { out.push_byte(',') }
+    out.push_str("\"contents\":[")
+    for i in 0..turn_blocks.len() {
+        if i > 0 { out.push_byte(',') }
+        let tb = turn_blocks[i]
+        let g_role = match tb.payload {
+            .Message { role, .. } => if role == .Assistant { "model" } else { "user" }
+            _ => "user"
+        }
+        out.push_str("{\"role\":")
+        zapd.ir.push_json_str(mut out, g_role)
+        out.push_str(",\"parts\":[{\"text\":")
+        zapd.ir.push_json_str(mut out, tb.draft_text())
+        out.push_str("}]}")
+    }
+    out.push_byte(']')
+
+    if !tools_collected.is_empty() {
+        tools_collected.sort_by { a, b => a.name.cmp(b.name) }
+        out.push_str(",\"tools\":[{\"functionDeclarations\":[")
+        for i in 0..tools_collected.len() {
+            if i > 0 { out.push_byte(',') }
+            let t = tools_collected[i]
+            out.push_str("{\"name\":")
+            zapd.ir.push_json_str(mut out, t.name)
+            out.push_str(",\"description\":")
+            zapd.ir.push_json_str(mut out, t.description)
+            out.push_str(",\"parameters\":")
+            out.push_str(t.input_schema_json)
+            out.push_byte('}')
+        }
+        out.push_str("]}]")
+    }
+    out.push_byte('}')
+
+    CompiledRequest {
+        provider: .Gemini
+        endpoint_path: "/v1beta/models/${opts.model}:generateContent"
+        body_json: out.to_str() ?? "{}"
+        stable_prefix_hash: stable_hash
+        cache_breakpoints_emitted: if !sys_parts.is_empty() { 1 } else { 0 }
+        message_count: turn_blocks.len()
+    }
+}
+
+priv fn compile_bedrock(frame: zapd.ir.ContextFrame, opts: CompileOptions) -> CompiledRequest {
+    let ordered = frame.ordered_blocks()
+    let stable_hash = frame.stable_prefix_hash()
+    let out = std.bytes.Bytes.with_capacity(512)
+    let sys_blocks: Vec<zapd.ir.ContextBlock> = []
+    let msg_blocks: Vec<zapd.ir.ContextBlock> = []
+    let breakpoints: u64 = 0
+
+    for i in 0..ordered.len() {
+        let b = ordered[i]
+        match b.stratum {
+            .PinnedPrefix | .MemorySlice => sys_blocks.push(b.clone())
+            .Turn | .Ephemeral => msg_blocks.push(b.clone())
+            .ToolSet => ()
+        }
+    }
+
+    out.push_byte('{')
+    let has_prev = false
+    if !sys_blocks.is_empty() {
+        out.push_str("\"system\":[")
+        for i in 0..sys_blocks.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str("{\"text\":")
+            zapd.ir.push_json_str(mut out, sys_blocks[i].draft_text())
+            out.push_byte('}')
+        }
+        out.push_str(",{\"cachePoint\":{\"type\":\"default\"}}]")
+        breakpoints += 1
+        has_prev = true
+    }
+
+    if has_prev { out.push_byte(',') }
+    out.push_str("\"messages\":[")
+    for i in 0..msg_blocks.len() {
+        if i > 0 { out.push_byte(',') }
+        let mb = msg_blocks[i]
+        let b_role = match mb.payload {
+            .Message { role, .. } => if role == .Assistant { "assistant" } else { "user" }
+            _ => "user"
+        }
+        out.push_str("{\"role\":")
+        zapd.ir.push_json_str(mut out, b_role)
+        out.push_str(",\"content\":[{\"text\":")
+        zapd.ir.push_json_str(mut out, mb.draft_text())
+        out.push_str("}]}")
+    }
+    out.push_str("]}")
+
+    CompiledRequest {
+        provider: .Bedrock
+        endpoint_path: "/model/${opts.model}/converse"
+        body_json: out.to_str() ?? "{}"
+        stable_prefix_hash: stable_hash
+        cache_breakpoints_emitted: breakpoints
+        message_count: msg_blocks.len()
+    }
+}
+
+/// Compile a ctxir ContextFrame into provider-specific wire JSON with optimal cache breakpoints.
+pub fn compile_frame(frame: zapd.ir.ContextFrame, provider: Provider, opts: CompileOptions) -> CompiledRequest {
+    match provider {
+        .OpenAI | .Ollama => compile_openai_or_ollama(frame, provider, opts)
+        .Anthropic => compile_anthropic(frame, opts)
+        .Gemini => compile_gemini(frame, opts)
+        .Bedrock => compile_bedrock(frame, opts)
+    }
+}
+
+// ============================================================================
+// Live OpenAI Chat Request Auto-Healer (for `zapd proxy`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct HealedChatRequest {
+    pub body_json: str
+    pub stable_prefix_hash: str
+    pub healed_lines: u64
+    pub system_text_healed: str
+    pub ephemeral_text_relocated: str
+}
+
+/// Zero-regex live auto-healer for incoming OpenAI-compatible `POST /v1/chat/completions` JSON.
+/// Preserves EVERY top-level request field (`model`, `stream`, `temperature`, `tools`, `options`, etc.)
+/// verbatim while healing `system`/`developer` prompt lines via `PrefixDiffHealer` and relocating
+/// volatile lines (timestamps, step counters, UUIDs, mutating headers) to the tail so KV caches stay warm!
+pub fn heal_openai_chat_request(
+    mut healer: zapd.lint.PrefixDiffHealer,
+    raw_json: str,
+) -> HealedChatRequest fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(raw_json)
+    if cur.kind()? != .Object {
+        return HealedChatRequest {
+            body_json: raw_json.clone()
+            stable_prefix_hash: zapd.ir.blake3_hex(raw_json)
+            healed_lines: 0
+            system_text_healed: ""
+            ephemeral_text_relocated: ""
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(raw_json.len() + 128)
+    out.push_byte('{')
+
+    let iter = cur
+    let first_field = true
+    let stable_hash = zapd.ir.blake3_hex(b"ctxir:prefix:v1")
+    let healed_lines: u64 = 0
+    let healed_sys = ""
+    let relocated_eph = ""
+    let has_cache_key = false
+
+    while iter.next_field()? is .Some(f) {
+        let key_buf = std.bytes.Bytes.with_capacity(f.key_raw.len())
+        key_buf.push_bytes(f.key_raw)
+        let key = key_buf.to_str() ?? ""
+        if key == "prompt_cache_key" {
+            has_cache_key = true
+        }
+
+        if !first_field { out.push_byte(',') }
+        first_field = false
+        zapd.ir.push_json_str(mut out, key)
+        out.push_byte(':')
+
+        if key == "messages" && f.value.kind()? == .Array {
+            // Collect system/developer text vs non-system raw message objects
+            let sys_parts: Vec<str> = []
+            let other_msgs_raw: Vec<str> = []
+            let m_iter = f.value
+            while m_iter.next_elem()? is .Some(msg_c) {
+                let role = msg_c.str_or("role", "")?
+                if (role == "system" || role == "developer") && msg_c.opt_str("content")? is .Some(c_str) {
+                    sys_parts.push(c_str)
+                } else {
+                    let raw_m = msg_c.raw()?
+                    let mb = std.bytes.Bytes.with_capacity(raw_m.len())
+                    mb.push_bytes(raw_m)
+                    other_msgs_raw.push(mb.to_str() ?? "{}")
+                }
+            }
+
+            out.push_byte('[')
+            let emitted_m: u64 = 0
+            if !sys_parts.is_empty() {
+                let combined_sys = zapd.lint.join_lines(sys_parts)
+                let h = healer.heal_system_prompt(combined_sys)
+                stable_hash = h.stable_prefix_hash
+                healed_lines = h.healed_line_count
+                healed_sys = h.pinned_text.clone()
+                relocated_eph = h.ephemeral_text.clone()
+
+                if !h.pinned_text.is_empty() {
+                    out.push_str("{\"role\":\"system\",\"content\":")
+                    zapd.ir.push_json_str(mut out, h.pinned_text)
+                    out.push_byte('}')
+                    emitted_m += 1
+                }
+            }
+
+            for mi in 0..other_msgs_raw.len() {
+                if emitted_m > 0 { out.push_byte(',') }
+                out.push_str(other_msgs_raw[mi])
+                emitted_m += 1
+            }
+
+            // Relocate volatile header lines to the tail as an ephemeral note so the KV prefix stays 100% locked!
+            if !relocated_eph.is_empty() {
+                if emitted_m > 0 { out.push_byte(',') }
+                out.push_str("{\"role\":\"user\",\"content\":")
+                let note = "[Runtime Context]\n${relocated_eph}"
+                zapd.ir.push_json_str(mut out, note)
+                out.push_byte('}')
+            }
+            out.push_byte(']')
+        } else {
+            let raw_val = f.value.raw()?
+            out.push_bytes(raw_val)
+        }
+    }
+
+    if !has_cache_key && !healed_sys.is_empty() {
+        if !first_field { out.push_byte(',') }
+        out.push_str("\"prompt_cache_key\":")
+        zapd.ir.push_json_str(mut out, short_prefix_key(stable_hash))
+    }
+    out.push_byte('}')
+
+    HealedChatRequest {
+        body_json: out.to_str() ?? raw_json.clone()
+        stable_prefix_hash: stable_hash
+        healed_lines
+        system_text_healed: healed_sys
+        ephemeral_text_relocated: relocated_eph
+    }
+}
