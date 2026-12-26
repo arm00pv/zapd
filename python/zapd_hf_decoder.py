@@ -168,7 +168,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark ZapD Lossless Speculative Decoding on any HuggingFace Causal LM")
     parser.add_argument("--model", required=True, help="HuggingFace model ID or local path (e.g. Qwen/Qwen2.5-0.5B-Instruct)")
     parser.add_argument("--max-new-tokens", type=int, default=128)
-    parser.add_argument("--device", default="auto", help="auto | cpu | cuda")
+    parser.add_argument("--device", default="auto", help="auto | cuda (NVIDIA/AMD ROCm) | xpu (Intel) | mps (Apple ARM) | cpu")
     args = parser.parse_args()
 
     try:
@@ -180,7 +180,17 @@ def main() -> None:
             "Install with: pip install torch transformers"
         ) from exc
 
-    device = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
+    if args.device == "auto":
+        if torch.cuda.is_available():
+            device = "cuda"  # Supports both NVIDIA CUDA and AMD ROCm (HIP)
+        elif hasattr(torch, "xpu") and torch.xpu.is_available():
+            device = "xpu"   # Intel Arc / Data Center GPU Max
+        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            device = "mps"   # Apple Silicon ARM GPU (Metal)
+        else:
+            device = "cpu"
+    else:
+        device = args.device
     print(f"Loading {args.model} on {device} ...")
     tok = AutoTokenizer.from_pretrained(args.model)
     model = AutoModelForCausalLM.from_pretrained(args.model).to(device).eval()
