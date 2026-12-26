@@ -99,7 +99,7 @@ jobs:
           blood build zapd --emit cdylib --emit-header dist\zapd.h -o dist\zapd.dll
           clang -std=c11 -I dist -I c_integration c_integration\test_c_abi.c dist\zapd.lib -o dist\test_c_abi.exe
           .\dist\test_c_abi.exe
-          clang++ -std=c++17 -O2 -I dist -I c_integration c_integration\test_cpp_plugin.cpp dist\zapd.lib -o dist\test_cpp_plugin.exe
+          clang++ -std=c++17 -O2 -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -I dist -I c_integration c_integration\test_cpp_plugin.cpp dist\zapd.lib -o dist\test_cpp_plugin.exe
           .\dist\test_cpp_plugin.exe
           python python\zapd_bridge.py
           python python\test_zapd_v02.py
