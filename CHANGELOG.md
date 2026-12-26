@@ -2,6 +2,20 @@
 
 All notable changes to **ZapD** are documented here.
 
+## [v0.8.0] — 2026-12-26
+- **Native Blood Cache-Bust Linter & Zero-Regex `PrefixDiffHealer` (`src/lint.blood`):**
+  - Statically detects ISO-8601 timestamps, UUIDs, volatile request/session markers, step counters, unordered multi-slice RAG blocks, and missing memory cache breakpoints inside stable `ctxir` strata (zero regexes, $\mathcal{O}(N)$ byte scanner).
+  - Stateful zero-regex `PrefixDiffHealer` diffs consecutive system prompts line-by-line and automatically relocates mutating header lines into `Stratum.Ephemeral` so `stable_prefix_hash` stays 100% locked across turns (proven across 100 randomized `pkg/verify` trials).
+- **Prefix-Safe Token/Cost Budget, Compaction, Sub-Agent Slicing & `EscalationRouter` (`src/budget.blood`):**
+  - Exact integer micro-USD pricing (`PricingMicroUsd`) and `check_budget` with KV-cache prefix crediting.
+  - Prefix-safe `compact_frame` (`DropOldestTurns`, `TruncateToolOutputs`, `SummarizeOldestTurns`, `PruneMemoryThenTurns`) proven via 100 `pkg/verify` trials to preserve `PinnedPrefix` hashes and monotonic stratum ordering.
+  - `slice_for_subagent` for lightweight sub-agent forks sharing the parent's KV prefix verbatim.
+  - `EscalationRouter` closing the loop directly between ZapD's live `EscalationHint` (`StayFast`/`ContractBlock`/`EscalateModel`), warm-cache hysteresis, and USD run budgets.
+- **New CLI, HTTP & `stdio` Endpoints:**
+  - CLI: `zapd lint <file|--text "..."> [--strict] [--json]` and `zapd heal <file1> [file2] [--json]`.
+  - HTTP/1.1 & `zapd stdio`: `POST /ctx/lint`, `POST /ctx/heal`, `POST /ctx/compact`, `POST /ctx/slice`, `POST /ctx/route` (`op`: `"lint"`, `"heal"`, `"compact"`, `"slice"`, `"route"`).
+- **Verification:** **27/27 native Blood tests** (`1,620` randomized `pkg/verify` trials), **`ok: 0 lint findings`**, Clang C11 + 6/6 Python lossless tests passing.
+
 ## [v0.7.0] — 2026-12-26
 - **Machine-Readable CLI (`--json`):** Added `--json` output to `zapd bench` and `zapd inspect <model.gguf>` for CI gates (`ctxir-gate`) and automated telemetry pipelines.
 - **Cross-Tokenizer Spillover Demo:** Added `python/zapd_cross_tokenizer.py` proving warm-session draft transfer across completely different LLM families & tokenizers (`lfm3:latest` → `deepseek-v4.1-flash:1214-cloud`) via `zapd_byte_propose`.

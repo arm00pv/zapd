@@ -4,8 +4,10 @@ ZapD is a **zero-training, tokenizer-agnostic, 100% lossless block-parallel spec
 
 ```mermaid
 flowchart TD
-    REQ["Agent / App Request"] --> IR["ctxir 5-Strata Context IR (ir.blood)<br/>PinnedPrefix -> ToolSet -> MemorySlice -> Turn -> Ephemeral"]
-    IR -->|"BLAKE3 ctxir:prefix:v1"| CACHE["Prefix-Hash SAM Shard Cache (O(1) mount)"]
+    REQ["Agent / App Request"] --> HEAL["Cache-Bust Linter & PrefixDiffHealer (lint.blood)<br/>Zero-regex volatile line relocation -> Ephemeral"]
+    HEAL --> IR["ctxir 5-Strata Context IR (ir.blood)<br/>PinnedPrefix -> ToolSet -> MemorySlice -> Turn -> Ephemeral"]
+    IR --> BUD["Budget, Prefix-Safe Compaction & Sub-Agent Slicing (budget.blood)"]
+    BUD -->|"BLAKE3 ctxir:prefix:v1"| CACHE["Prefix-Hash SAM Shard Cache (O(1) mount)"]
     IR -->|"ToolSet Schemas"| STRUCT["Canonical Tool / JSON Structural Zapper"]
 
     CACHE --> HOT["Hot Request SAM (sam.blood)<br/>Stratum-weighted + prev_endpos"]
@@ -21,7 +23,7 @@ flowchart TD
     LLM -->|"Single parallel forward pass + logits"| VER["100% Lossless Verifier & Exact KV-Cache Rollback"]
     VER -->|"Verified tokens + rejections"| WARM
     VER -->|"Error-driven perceptron update"| MH
-    VER -->|"EscalationHint"| ESC["ctxir EscalationRouter / Spillover"]
+    VER -->|"EscalationHint"| ESC["Native EscalationRouter (budget.blood)<br/>Warm-cache hysteresis + micro-USD budgets -> Spillover"]
 ```
 
 ---
@@ -41,5 +43,6 @@ flowchart TD
 3. **Zero-`Unsafe` Native Execution Surfaces:**
    - **C-ABI Shared Library (`zapd.dll` / `libzapd.so` / `libzapd.dylib` + `zapd.h`):** `37.8 µs/call` fast-path from Python `ctypes` or native C11/C++ (`c_integration/zapd_llama_adapter.h` for `llama.cpp`).
    - **Zero-TCP Persistent Worker (`zapd stdio`):** `55.0 µs/call` stateful NDJSON pipe worker with full warm memory.
-   - **Zero-Dependency HTTP/1.1 Keep-Alive Sidecar (`zapd serve`):** `/zap/*`, `/metrics`, `/metrics/prometheus`, and live `/ui` dashboard.
+   - **Zero-Dependency HTTP/1.1 Keep-Alive Sidecar (`zapd serve`):** `/zap/*`, `/ctx/lint`, `/ctx/heal`, `/ctx/compact`, `/ctx/slice`, `/ctx/route`, `/metrics`, `/metrics/prometheus`, and live `/ui` dashboard.
+   - **Native Blood Prefill Tooling (`lint.blood` + `budget.blood`):** Static cache-bust linter (`zapd lint`), zero-regex `PrefixDiffHealer` (`zapd heal`), prefix-safe compaction, sub-agent slicing, and `EscalationRouter` fused directly with ZapD's `EscalationHint`.
    - **GGUF Header Inspector (`zapd inspect`):** Reads only 256 KiB via `pread` to auto-calibrate ZapD's roofline parameters for any local GGUF model.

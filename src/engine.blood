@@ -32,6 +32,8 @@ pub struct ZapEngine {
     pub structural_sam: zapd.sam.SuffixAutomaton
     pub transitions: zapd.sam.OnlineTransitionGraph
     pub micro_head: zapd.microhead.OnlineMicroHead
+    pub healer: zapd.lint.PrefixDiffHealer
+    pub router: zapd.budget.EscalationRouter
     pub controller: zapd.controller.ZapControllerState
     /// Cached Hot SAM shards keyed by ctxir stable prefix BLAKE3 hash for O(1) prefix reuse.
     pub prefix_sam_cache: Map<str, zapd.sam.SuffixAutomaton>
@@ -45,12 +47,19 @@ pub struct ZapEngine {
 }
 
 pub fn ZapEngine.new(config: zapd.controller.ZapConfig) -> ZapEngine {
+    let default_models: Vec<zapd.budget.ModelCandidate> = [
+        zapd.budget.ModelCandidate { name: "local-fast", tier: .Fast, pricing: zapd.budget.PricingMicroUsd.local_free(), max_context_tokens: 32_768 },
+        zapd.budget.ModelCandidate { name: "cloud-balanced", tier: .Balanced, pricing: zapd.budget.PricingMicroUsd.anthropic_sonnet(), max_context_tokens: 200_000 },
+        zapd.budget.ModelCandidate { name: "cloud-frontier", tier: .Frontier, pricing: zapd.budget.PricingMicroUsd.openai_gpt5(), max_context_tokens: 200_000 },
+    ]
     ZapEngine {
         hot_sam: zapd.sam.SuffixAutomaton.new()
         warm_sam: zapd.sam.SuffixAutomaton.new()
         structural_sam: zapd.sam.SuffixAutomaton.new()
         transitions: zapd.sam.OnlineTransitionGraph.new()
         micro_head: zapd.microhead.OnlineMicroHead.new()
+        healer: zapd.lint.PrefixDiffHealer.new()
+        router: zapd.budget.EscalationRouter.new(move default_models, zapd.budget.EscalationPolicy {})
         controller: zapd.controller.ZapControllerState.new(config)
         prefix_sam_cache: Map.new()
         sam_cache_hits: 0

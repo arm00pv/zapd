@@ -12,7 +12,11 @@ namespace zapd.server
 //   POST /zap/ingest           -> Ingest ctxir block(s) or pre-tokenized prompt tokens
 //   POST /zap/propose          -> Propose dynamic flat block + optional DraftTree
 //   POST /zap/commit           -> Lossless greedy verification + KV rollback + controller step
-//   POST /zap/reset            -> Reset Hot SAM while keeping Warm SAM & Prefix SAM Cache
+//   POST /zap/byte_propose        -> Cross-tokenizer UTF-8 byte-level draft proposal
+//   POST /zap/reset               -> Reset Hot SAM while keeping Warm SAM & Prefix SAM Cache
+//   POST /ctx/lint                -> Statically lint a ctxir frame for cache-busting patterns
+//   POST /ctx/heal                -> Zero-regex stateful PrefixDiffHealer on raw system prompt
+//   POST /ctx/compact             -> Prefix-cache-safe token-budget compaction
 
 pub struct HttpResponse {
     pub status_code: u16
@@ -204,7 +208,7 @@ priv fn dashboard_html() -> str {
 <body>
 <div class="wrap">
   <h1>ZapD Sidecar</h1>
-  <div class="sub">Universal Block-Parallel Speculative Decoder + ctxir 5-Strata IR &middot; Native Blood v0.7.0</div>
+  <div class="sub">Universal Block-Parallel Speculative Decoder + ctxir 5-Strata IR &middot; Native Blood v0.8.0</div>
   <div class="grid">
     <div class="card"><div class="lbl">Mean &tau; (tok/pass)</div><div class="val accent" id="tau">1.00x</div></div>
     <div class="card"><div class="lbl">Accept Rate</div><div class="val" id="acc">0%</div></div>
@@ -249,7 +253,7 @@ tick(); setInterval(tick, 1000);
 /// Separated from socket I/O so it can be unit-tested deterministically with zero network overhead!
 pub fn handle_request(mut eng: zapd.engine.ZapEngine, method: str, path: str, body: str) -> HttpResponse {
     if method == "GET" && path == "/health" {
-        return ok_json("{\"status\":\"ok\",\"engine\":\"zapd-blood\",\"version\":\"0.7.0\"}")
+        return ok_json("{\"status\":\"ok\",\"engine\":\"zapd-blood\",\"version\":\"0.8.0\"}")
     }
     if method == "GET" && path == "/metrics" {
         return ok_json(metrics_json(eng))
@@ -276,7 +280,182 @@ pub fn handle_request(mut eng: zapd.engine.ZapEngine, method: str, path: str, bo
     if method == "POST" && path == "/zap/byte_propose" {
         return handle_byte_propose(body)
     }
+    if method == "POST" && path == "/ctx/lint" {
+        return handle_ctx_lint(body)
+    }
+    if method == "POST" && path == "/ctx/heal" {
+        return handle_ctx_heal(mut eng, body)
+    }
+    if method == "POST" && path == "/ctx/compact" {
+        return handle_ctx_compact(body)
+    }
+    if method == "POST" && path == "/ctx/slice" {
+        return handle_ctx_slice(body)
+    }
+    if method == "POST" && path == "/ctx/route" {
+        return handle_ctx_route(mut eng, body)
+    }
     err_json(404, "Not Found", "unknown endpoint")
+}
+
+priv fn parse_frame_from_json(cur: std.json.Cursor) -> zapd.ir.ContextFrame fails { std.json.Bad, zapd.ir.IrError } {
+    let sort_mem = cur.bool_or("sort_memory", false)?
+    let f = if sort_mem {
+        zapd.ir.ContextFrame.new().with_memory_ordering(.SortById)
+    } else {
+        zapd.ir.ContextFrame.new()
+    }
+    if cur.opt_str("pinned_prefix")? is .Some(s) {
+        f.push_block(zapd.ir.ContextBlock.pinned_prefix("sys", s)?)?
+    }
+    if cur.opt_str("memory_slice")? is .Some(s) {
+        f.push_block(zapd.ir.ContextBlock.memory_slice("mem-0", s, .None)?)?
+    }
+    if cur.opt_field("memory_slices")? is .Some(mc) {
+        let iter = mc
+        let idx: u64 = 0
+        while iter.next_elem()? is .Some(elem) {
+            let txt = elem.as_str()?
+            f.push_block(zapd.ir.ContextBlock.memory_slice("mem-${idx}", txt, .None)?)?
+            idx += 1
+        }
+    }
+    if cur.opt_field("turns")? is .Some(tc) {
+        let iter = tc
+        let idx: u64 = 0
+        while iter.next_elem()? is .Some(elem) {
+            let txt = elem.as_str()?
+            let role: zapd.ir.Role = if idx % 2 == 0 { .User } else { .Assistant }
+            f.push_block(zapd.ir.ContextBlock.turn("t-${idx}", role, txt, .None, .None)?)?
+            idx += 1
+        }
+    } else if cur.opt_str("turn")? is .Some(s) {
+        f.push_block(zapd.ir.ContextBlock.turn("t-0", .User, s, .None, .None)?)?
+    }
+    if cur.opt_str("ephemeral")? is .Some(s) {
+        f.push_block(zapd.ir.ContextBlock.ephemeral("eph", s)?)?
+    }
+    f
+}
+
+priv fn handle_ctx_lint(body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let res = try {
+        let f = parse_frame_from_json(cur)?
+        let report = zapd.lint.lint_frame(f)
+        return ok_json(report.to_json())
+    } catch {
+        std.json.Bad { .. } => err_json(400, "Bad Request", "invalid ctx/lint json")
+        zapd.ir.IrError.EmptyBlockId
+        | zapd.ir.IrError.EmptyToolName
+        | zapd.ir.IrError.DuplicateBlockId { .. }
+        | zapd.ir.IrError.DuplicateToolName { .. }
+        | zapd.ir.IrError.InvalidJson { .. } => err_json(400, "Bad Request", "invalid ctxir block")
+    }
+    res
+}
+
+priv fn handle_ctx_heal(mut eng: zapd.engine.ZapEngine, body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let res = try {
+        let reset = cur.bool_or("reset", false)?
+        if reset { eng.healer.reset() }
+        let prompt = cur.str_or("system_prompt", "")?
+        let healed = eng.healer.heal_system_prompt(prompt)
+        return ok_json(healed.to_json())
+    } catch {
+        std.json.Bad { .. } => err_json(400, "Bad Request", "invalid ctx/heal json")
+    }
+    res
+}
+
+priv fn handle_ctx_compact(body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let res = try {
+        let f = parse_frame_from_json(cur)?
+        let max_tokens = cur.u64_or("max_tokens", 1024)?
+        let keep_recent = cur.u64_or("keep_recent", 2)?
+        let strat_name = cur.str_or("strategy", "drop_oldest_turns")?
+        let policy = zapd.budget.BudgetPolicy {
+            max_tokens: .Some(max_tokens)
+            max_cost_micro_usd: .None
+            min_recent_turns: keep_recent
+            protect_pinned_prefix: true
+        }
+        let strat: zapd.budget.CompactionStrategy = if strat_name == "summarize_oldest_turns" {
+            .SummarizeOldestTurns { keep_recent, summary_block_id: "compacted-digest", max_summary_chars: 400 }
+        } else if strat_name == "prune_memory_then_turns" {
+            .PruneMemoryThenTurns { keep_recent_turns: keep_recent }
+        } else if strat_name == "truncate_tool_outputs" {
+            .TruncateToolOutputs { max_tool_output_chars: 128, keep_recent }
+        } else {
+            .DropOldestTurns { keep_recent }
+        }
+        let comp = zapd.budget.compact_frame(f, policy, strat)
+        return ok_json(comp.to_json())
+    } catch {
+        std.json.Bad { .. } => err_json(400, "Bad Request", "invalid ctx/compact json")
+        zapd.ir.IrError.EmptyBlockId
+        | zapd.ir.IrError.EmptyToolName
+        | zapd.ir.IrError.DuplicateBlockId { .. }
+        | zapd.ir.IrError.DuplicateToolName { .. }
+        | zapd.ir.IrError.InvalidJson { .. } => err_json(400, "Bad Request", "invalid ctxir block")
+    }
+    res
+}
+
+priv fn handle_ctx_slice(body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let res = try {
+        let f = parse_frame_from_json(cur)?
+        let recent_turns = cur.u64_or("recent_turns", 0)?
+        let task_prompt = cur.opt_str("task_prompt")?
+        let preserve_eph = cur.bool_or("preserve_ephemeral", false)?
+        let max_tok: Option<u64> = if cur.opt_field("max_tokens")? is .Some(mc) {
+            .Some(mc.as_u64()?)
+        } else {
+            .None
+        }
+        let sp = zapd.budget.SlicePolicy {
+            inherit_through: .MemorySlice
+            recent_turns
+            task_prompt
+            task_block_id: "subagent-task"
+            preserve_ephemeral: preserve_eph
+            max_tokens: max_tok
+        }
+        let rep = zapd.budget.slice_for_subagent(f, sp)
+        return ok_json(rep.to_json())
+    } catch {
+        std.json.Bad { .. } => err_json(400, "Bad Request", "invalid ctx/slice json")
+        zapd.ir.IrError.EmptyBlockId
+        | zapd.ir.IrError.EmptyToolName
+        | zapd.ir.IrError.DuplicateBlockId { .. }
+        | zapd.ir.IrError.DuplicateToolName { .. }
+        | zapd.ir.IrError.InvalidJson { .. } => err_json(400, "Bad Request", "invalid ctxir block")
+    }
+    res
+}
+
+priv fn handle_ctx_route(mut eng: zapd.engine.ZapEngine, body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let res = try {
+        let hint_str = cur.str_or("escalation_hint", "stay_fast")?
+        let hint: zapd.controller.EscalationHint = if hint_str == "escalate_model" {
+            .EscalateModel
+        } else if hint_str == "contract_block" {
+            .ContractBlock
+        } else {
+            .StayFast
+        }
+        let frame_tokens = cur.u64_or("frame_tokens", 1024)?
+        let prefix_hit_milli = cur.u64_or("prefix_hit_milli", 0)?
+        let dec = eng.router.route_step(hint, frame_tokens, prefix_hit_milli)
+        return ok_json(dec.to_json())
+    } catch {
+        std.json.Bad { .. } => err_json(400, "Bad Request", "invalid ctx/route json")
+    }
+    res
 }
 
 priv fn handle_byte_propose(body: str) -> HttpResponse {

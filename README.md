@@ -42,12 +42,12 @@ Running **Rust `ctxir-proxy` (`v1.18.0`)** + **Native Blood `zapd.exe serve` (`v
 
 ## What ZapD Combines
 
-- **From `ctxir` ([arm00pv/ctxir](https://github.com/arm00pv/ctxir)):** 5 ordered Cache Strata, recursive canonical JSON, byte-for-byte compatible `ctxir:prefix:v1` BLAKE3 cumulative prefix-hash chains, BLAKE3 Rendezvous (HRW) replica affinity routing, and **prefix-hash-keyed SAM shard caching** ($\mathcal{O}(1)$ mount on cache hit).
+- **From `ctxir` ([arm00pv/ctxir](https://github.com/arm00pv/ctxir)):** 5 ordered Cache Strata, recursive canonical JSON, byte-for-byte compatible `ctxir:prefix:v1` BLAKE3 cumulative prefix-hash chains, BLAKE3 Rendezvous (HRW) replica affinity routing, **native Blood cache-bust linter + zero-regex `PrefixDiffHealer` (`src/lint.blood`)**, **prefix-safe compaction, sub-agent slicing & `EscalationRouter` (`src/budget.blood`)**, and **prefix-hash-keyed SAM shard caching** ($\mathcal{O}(1)$ mount on cache hit).
 - **From SAM / SuffixDecoding:** $\mathcal{O}(1)$-amortized **Stratum-Weighted Suffix Automaton** with `prev_endpos` historical-match tracking (so online self-extension never masks prior buffer continuations).
 - **From DFlash2 & DSpark:** **Semi-Autoregressive Candidate Path Selector** + **Deduplicated Multi-Branch `DraftTree`** fusing Hot SAM, Warm Session SAM, Canonical Tool Zapper, Online Bigram/Trigram Transition Graph, and **Mode 2 Online Self-Distilling Micro-Head** (`src/microhead.blood` — predicts 8 horizons in parallel using multi-scale anchor + skip-gram features and learns online from live target rejections with zero offline training).
 - **From DSpark & PARD-2:** **Confidence-Scheduled Dynamic Block Sizing** (the *Zap Controller*) adapting $L \in [L_{\min}, L_{\max}]$ from live target entropy, rolling prefix survival $\hat{\alpha}$, and hardware/batch roofline load — emitting `EscalationHint` signals for `ctxir`'s `EscalationRouter`.
 - **From Blood (`pkg/verify` + `cdylib` + `std.sys.Net`):**
-  - **950+ randomized property-based proofs** via `pkg/verify` proving stratum ordering, 100% lossless greedy + multi-branch tree verification, exact KV-cache rollback (`accepted + rollback == draft_len`, `next_kv_len == prev_kv_len + emitted`), and stochastic rejection-sampling bounds.
+  - **1,620+ randomized property-based proofs** via `pkg/verify` proving stratum ordering, 100% lossless greedy + multi-branch tree verification, exact KV-cache rollback (`accepted + rollback == draft_len`, `next_kv_len == prev_kv_len + emitted`), UTF-8 safe byte-prefix alignment, `PrefixDiffHealer` prefix-hash stability, prefix-safe compaction, and stochastic rejection-sampling bounds.
   - Compiles to a standalone native executable (`zapd.exe`), a **zero-dependency HTTP/1.1 sidecar** (`zapd serve` with `/ui` & `/metrics/prometheus`), and a **zero-`Unsafe` C-ABI shared library** (`zapd.dll` + auto-generated `zapd.h`).
 
 ---

@@ -35,6 +35,11 @@ pub fn dispatch_ndjson_line(mut eng: zapd.engine.ZapEngine, line: str) -> (bool,
         "propose" => zapd.server.handle_request(mut eng, "POST", "/zap/propose", trimmed)
         "commit" => zapd.server.handle_request(mut eng, "POST", "/zap/commit", trimmed)
         "byte_propose" => zapd.server.handle_request(mut eng, "POST", "/zap/byte_propose", trimmed)
+        "lint" => zapd.server.handle_request(mut eng, "POST", "/ctx/lint", trimmed)
+        "heal" => zapd.server.handle_request(mut eng, "POST", "/ctx/heal", trimmed)
+        "compact" => zapd.server.handle_request(mut eng, "POST", "/ctx/compact", trimmed)
+        "slice" => zapd.server.handle_request(mut eng, "POST", "/ctx/slice", trimmed)
+        "route" => zapd.server.handle_request(mut eng, "POST", "/ctx/route", trimmed)
         _ => zapd.server.HttpResponse {
             status_code: 400
             status_text: "Bad Request"

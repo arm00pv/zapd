@@ -1,0 +1,569 @@
+namespace zapd.lint
+
+// Native Blood Cache-Bust Linter & Zero-Regex PrefixDiffHealer.
+// Detects volatile timestamps, UUIDs, request/session markers, and unordered RAG slices
+// inside stable ctxir strata, and automatically relocates mutating system-prompt lines
+// into Stratum.Ephemeral so KV-cache prefix hashes remain 100% constant across turns.
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum LintSeverity {
+    Info
+    Warning
+    Error
+}
+
+pub fn LintSeverity.as_str(s: LintSeverity) -> str {
+    match s {
+        .Info => "info"
+        .Warning => "warning"
+        .Error => "error"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum LintCode {
+    VolatileTimestampInStableStratum
+    VolatileUuidInStableStratum
+    VolatileRequestMarkerInStableStratum
+    UnorderedMemoryWithMultipleSlices
+    MissingMemoryCacheBreakpoint
+    LargeEphemeralBlock
+}
+
+pub fn LintCode.as_str(c: LintCode) -> str {
+    match c {
+        .VolatileTimestampInStableStratum => "volatile_timestamp_in_stable_stratum"
+        .VolatileUuidInStableStratum => "volatile_uuid_in_stable_stratum"
+        .VolatileRequestMarkerInStableStratum => "volatile_request_marker_in_stable_stratum"
+        .UnorderedMemoryWithMultipleSlices => "unordered_memory_with_multiple_slices"
+        .MissingMemoryCacheBreakpoint => "missing_memory_cache_breakpoint"
+        .LargeEphemeralBlock => "large_ephemeral_block"
+    }
+}
+
+@derive(Eq, Show)
+pub struct LintFinding {
+    pub code: LintCode
+    pub severity: LintSeverity
+    pub block_id: Option<str>
+    pub stratum: Option<zapd.ir.Stratum>
+    pub message: str
+    pub suggestion: str
+}
+
+@derive(Eq, Show)
+pub struct LintReport {
+    pub findings: Vec<LintFinding>
+}
+
+pub fn LintReport.is_clean(r: LintReport) -> bool {
+    r.findings.is_empty()
+}
+
+pub fn LintReport.has_errors(r: LintReport) -> bool {
+    for i in 0..r.findings.len() {
+        if r.findings[i].severity == .Error {
+            return true
+        }
+    }
+    false
+}
+
+pub fn LintReport.count_severity(r: LintReport, sev: LintSeverity) -> u64 {
+    let n: u64 = 0
+    for i in 0..r.findings.len() {
+        if r.findings[i].severity == sev {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn LintReport.to_json(r: LintReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"clean\":")
+    if r.is_clean() { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(",\"errors\":")
+    out.push_u64(r.count_severity(.Error))
+    out.push_str(",\"warnings\":")
+    out.push_u64(r.count_severity(.Warning))
+    out.push_str(",\"info\":")
+    out.push_u64(r.count_severity(.Info))
+    out.push_str(",\"findings\":[")
+    for i in 0..r.findings.len() {
+        if i > 0 { out.push_byte(',') }
+        let f = r.findings[i]
+        out.push_str("{\"code\":")
+        zapd.ir.push_json_str(mut out, f.code.as_str())
+        out.push_str(",\"severity\":")
+        zapd.ir.push_json_str(mut out, f.severity.as_str())
+        out.push_str(",\"block_id\":")
+        match f.block_id {
+            .Some(bid) => zapd.ir.push_json_str(mut out, bid)
+            .None => out.push_str("null")
+        }
+        out.push_str(",\"stratum\":")
+        match f.stratum {
+            .Some(st) => zapd.ir.push_json_str(mut out, st.as_str())
+            .None => out.push_str("null")
+        }
+        out.push_str(",\"message\":")
+        zapd.ir.push_json_str(mut out, f.message)
+        out.push_str(",\"suggestion\":")
+        zapd.ir.push_json_str(mut out, f.suggestion)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+// ============================================================================
+// Zero-Regex Deterministic Scanners (O(N), ReDoS-free)
+// ============================================================================
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn ascii_to_lower(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let view = raw.view_of()
+    let out = std.bytes.Bytes.with_capacity(view.len())
+    for i in 0..view.len() {
+        out.push_byte(ascii_lower_byte(view[i]))
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Detect ISO-8601 timestamp (`YYYY-MM-DD[T| ]HH:MM...`) without regexes.
+pub fn find_iso_timestamp(text: str) -> Option<str> {
+    let raw = std.bytes.of_str(text)
+    let v = raw.view_of()
+    let n = v.len()
+    if n < 16 { return .None }
+
+    let limit = n - 15
+    for i in 0..limit {
+        if is_ascii_digit(v[i])
+            && is_ascii_digit(v[i + 1])
+            && is_ascii_digit(v[i + 2])
+            && is_ascii_digit(v[i + 3])
+            && v[i + 4] == '-'
+            && is_ascii_digit(v[i + 5])
+            && is_ascii_digit(v[i + 6])
+            && v[i + 7] == '-'
+            && is_ascii_digit(v[i + 8])
+            && is_ascii_digit(v[i + 9])
+            && (v[i + 10] == 'T' || v[i + 10] == 't' || v[i + 10] == ' ')
+            && is_ascii_digit(v[i + 11])
+            && is_ascii_digit(v[i + 12])
+            && v[i + 13] == ':'
+            && is_ascii_digit(v[i + 14])
+            && is_ascii_digit(v[i + 15])
+        {
+            let end = std.num.min(n, i + 20)
+            let sample = std.text.from_utf8_slice(v[i..end]) catch {
+                std.Malformed { .. } => "timestamp"
+            }
+            return .Some(sample)
+        }
+    }
+    .None
+}
+
+/// Detect canonical UUID (`8-4-4-4-12` hex digits) without regexes.
+pub fn find_uuid(text: str) -> Option<str> {
+    let raw = std.bytes.of_str(text)
+    let v = raw.view_of()
+    let n = v.len()
+    if n < 36 { return .None }
+
+    let limit = n - 35
+    for i in 0..limit {
+        if v[i + 8] == '-' && v[i + 13] == '-' && v[i + 18] == '-' && v[i + 23] == '-' {
+            let valid = for k in 0u64..36u64 {
+                if k == 8 || k == 13 || k == 18 || k == 23 { continue }
+                if !is_ascii_hex(v[i + k]) { break false }
+            } else {
+                true
+            }
+            if valid {
+                let sample = std.text.from_utf8_slice(v[i..(i + 36)]) catch {
+                    std.Malformed { .. } => "uuid"
+                }
+                return .Some(sample)
+            }
+        }
+    }
+    .None
+}
+
+/// Detect volatile per-request markers (`request_id`, `trace_id`, `session_id`, `nonce`, `step N of M`, etc.).
+pub fn find_volatile_marker(text: str) -> Option<str> {
+    let lower = ascii_to_lower(text)
+    let markers: Vec<str> = [
+        "request_id",
+        "request-id",
+        "trace_id",
+        "trace-id",
+        "session_id",
+        "session-id",
+        "x-request-id",
+        "nonce=",
+        "nonce:",
+        "current_time",
+        "current time:",
+        "timestamp=",
+        "timestamp:",
+        "utc_now",
+    ]
+    for i in 0..markers.len() {
+        if lower.contains(markers[i]) {
+            return .Some(markers[i].clone())
+        }
+    }
+    // Check for "step <digit>" counter lines (e.g. "Step 3 of 12")
+    let raw = std.bytes.of_str(lower)
+    let v = raw.view_of()
+    if v.len() >= 6 {
+        let lim = v.len() - 5
+        for i in 0..lim {
+            if v[i] == 's' && v[i + 1] == 't' && v[i + 2] == 'e' && v[i + 3] == 'p' && v[i + 4] == ' ' && is_ascii_digit(v[i + 5]) {
+                return .Some("step <n>")
+            }
+        }
+    }
+    .None
+}
+
+/// Returns true if a single line contains any known cache-busting volatile pattern.
+pub fn line_is_volatile(line: str) -> bool {
+    if find_iso_timestamp(line) is .Some(_) { return true }
+    if find_uuid(line) is .Some(_) { return true }
+    if find_volatile_marker(line) is .Some(_) { return true }
+    false
+}
+
+/// Statically inspect a ContextFrame for hidden KV-cache-busting patterns.
+pub fn lint_frame(frame: zapd.ir.ContextFrame) -> LintReport {
+    let findings: Vec<LintFinding> = []
+    let ordered = frame.ordered_blocks()
+
+    let total_bytes: u64 = 0
+    for i in 0..ordered.len() {
+        total_bytes += ordered[i].canonical_json().len()
+    }
+
+    let mem_indices: Vec<u64> = []
+    let has_turns = false
+
+    for i in 0..ordered.len() {
+        let b = ordered[i]
+        match b.stratum {
+            .PinnedPrefix | .ToolSet => {
+                let text = b.draft_text()
+                if find_iso_timestamp(text) is .Some(sample) {
+                    findings.push(LintFinding {
+                        code: .VolatileTimestampInStableStratum
+                        severity: .Error
+                        block_id: .Some(b.id.clone())
+                        stratum: .Some(b.stratum)
+                        message: "Timestamp `${sample}` inside ${b.stratum.as_str()} block `${b.id}` busts 100% of downstream KV cache."
+                        suggestion: "Relocate volatile timestamps to Stratum.Ephemeral via upsert_ephemeral or PrefixDiffHealer."
+                    })
+                }
+                if find_uuid(text) is .Some(sample) {
+                    findings.push(LintFinding {
+                        code: .VolatileUuidInStableStratum
+                        severity: .Warning
+                        block_id: .Some(b.id.clone())
+                        stratum: .Some(b.stratum)
+                        message: "UUID `${sample}` inside ${b.stratum.as_str()} block `${b.id}` invalidates prefix caches across sessions."
+                        suggestion: "Move per-request/session UUIDs into Stratum.Ephemeral or Stratum.Turn."
+                    })
+                }
+                if find_volatile_marker(text) is .Some(marker) {
+                    findings.push(LintFinding {
+                        code: .VolatileRequestMarkerInStableStratum
+                        severity: .Warning
+                        block_id: .Some(b.id.clone())
+                        stratum: .Some(b.stratum)
+                        message: "Volatile marker `${marker}` inside ${b.stratum.as_str()} block `${b.id}`."
+                        suggestion: "Keep per-request identifiers, clocks, and step counters in Stratum.Ephemeral."
+                    })
+                }
+            }
+            .MemorySlice => {
+                mem_indices.push(i)
+                let text = b.draft_text()
+                if find_iso_timestamp(text) is .Some(sample) {
+                    findings.push(LintFinding {
+                        code: .VolatileTimestampInStableStratum
+                        severity: .Warning
+                        block_id: .Some(b.id.clone())
+                        stratum: .Some(.MemorySlice)
+                        message: "Timestamp `${sample}` inside memory_slice `${b.id}` invalidates downstream turn caches on refresh."
+                        suggestion: "Store freshness metadata in Provenance.ttl_secs or Stratum.Ephemeral."
+                    })
+                }
+            }
+            .Turn => {
+                has_turns = true
+            }
+            .Ephemeral => {
+                let b_len = b.canonical_json().len()
+                if total_bytes > 0 && b_len > 1000 && (b_len * 100) / total_bytes > 40 {
+                    let pct = (b_len * 100) / total_bytes
+                    findings.push(LintFinding {
+                        code: .LargeEphemeralBlock
+                        severity: .Warning
+                        block_id: .Some(b.id.clone())
+                        stratum: .Some(.Ephemeral)
+                        message: "Ephemeral block `${b.id}` is ${b_len} bytes (${pct}% of frame); uncached payload wastes prefill compute."
+                        suggestion: "Move reusable instructions or retrieved docs into PinnedPrefix or MemorySlice."
+                    })
+                }
+            }
+        }
+    }
+
+    if mem_indices.len() >= 2 && frame.memory_ordering == .PreserveOrder {
+        findings.push(LintFinding {
+            code: .UnorderedMemoryWithMultipleSlices
+            severity: .Info
+            block_id: .None
+            stratum: .Some(.MemorySlice)
+            message: "Frame has ${mem_indices.len()} memory slices with PreserveOrder; concurrent RAG fetches can shuffle order and bust cache."
+            suggestion: "Use ContextFrame.with_memory_ordering(.SortById) when rank order is not strictly required."
+        })
+    }
+
+    if has_turns && !mem_indices.is_empty() {
+        let last_mem = ordered[mem_indices[mem_indices.len() - 1]]
+        if !last_mem.cache_breakpoint {
+            findings.push(LintFinding {
+                code: .MissingMemoryCacheBreakpoint
+                severity: .Info
+                block_id: .Some(last_mem.id.clone())
+                stratum: .Some(.MemorySlice)
+                message: "Last memory_slice `${last_mem.id}` precedes turns without an explicit cache_breakpoint."
+                suggestion: "Mark the final stable MemorySlice with cache_breakpoint = true."
+            })
+        }
+    }
+
+    LintReport { findings }
+}
+
+// ============================================================================
+// Zero-Regex Stateful PrefixDiffHealer
+// ============================================================================
+
+/// Split normalized LF text into lines cleanly (preserving empty interior lines).
+pub fn split_lines(text: str) -> Vec<str> {
+    let norm = zapd.ir.normalize_text(text)
+    let raw = std.bytes.of_str(norm)
+    let v = raw.view_of()
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..v.len() {
+        if v[i] == '\n' {
+            let buf = std.bytes.Bytes.with_capacity(i - start)
+            buf.push_bytes(v[start..i])
+            lines.push(buf.to_str() ?? "")
+            start = i + 1
+        }
+    }
+    if start <= v.len() {
+        let buf = std.bytes.Bytes.with_capacity(v.len() - start)
+        buf.push_bytes(v[start..v.len()])
+        lines.push(buf.to_str() ?? "")
+    }
+    lines
+}
+
+pub fn join_lines(lines: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..lines.len() {
+        if i > 0 { out.push_byte('\n') }
+        out.push_str(lines[i])
+    }
+    out.to_str() ?? ""
+}
+
+@derive(Eq, Show)
+pub struct HealedPrompt {
+    pub pinned_text: str
+    pub ephemeral_text: str
+    pub healed_line_count: u64
+    pub total_line_count: u64
+    pub stable_prefix_hash: str
+    pub turns_observed: u64
+}
+
+pub fn HealedPrompt.to_json(h: HealedPrompt) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"pinned_text\":")
+    zapd.ir.push_json_str(mut out, h.pinned_text)
+    out.push_str(",\"ephemeral_text\":")
+    zapd.ir.push_json_str(mut out, h.ephemeral_text)
+    out.push_str(",\"healed_line_count\":")
+    out.push_u64(h.healed_line_count)
+    out.push_str(",\"total_line_count\":")
+    out.push_u64(h.total_line_count)
+    out.push_str(",\"stable_prefix_hash\":")
+    zapd.ir.push_json_str(mut out, h.stable_prefix_hash)
+    out.push_str(",\"turns_observed\":")
+    out.push_u64(h.turns_observed)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+/// Zero-regex stateful line-diff healer.
+/// Automatically discovers ANY mutating line across consecutive turns (timestamps, step counters,
+/// git dirty file counts, token budgets, UUIDs, custom agent headers) and relocates it out of
+/// `PinnedPrefix` into `Stratum.Ephemeral` so the stable prefix hash stays 100% locked across turns.
+pub struct PrefixDiffHealer {
+    pub prev_lines: Option<Vec<str>>
+    pub volatile_indices: Set<u64>
+    pub turns_observed: u64
+    pub total_lines_healed: u64
+}
+
+pub fn PrefixDiffHealer.new() -> PrefixDiffHealer {
+    PrefixDiffHealer {
+        prev_lines: .None
+        volatile_indices: Set.new()
+        turns_observed: 0
+        total_lines_healed: 0
+    }
+}
+
+pub fn PrefixDiffHealer.reset(mut h: PrefixDiffHealer) {
+    h.prev_lines = .None
+    h.volatile_indices = Set.new()
+    h.turns_observed = 0
+    h.total_lines_healed = 0
+}
+
+pub fn PrefixDiffHealer.heal_system_prompt(mut h: PrefixDiffHealer, raw_prompt: str) -> HealedPrompt {
+    let lines = split_lines(raw_prompt)
+    h.turns_observed += 1
+
+    // 1. Dynamic zero-regex diff against previous turn
+    if h.prev_lines is .Some(prev) {
+        let min_len = std.num.min(prev.len(), lines.len())
+        for i in 0..min_len {
+            if prev[i] != lines[i] {
+                let _ = h.volatile_indices.insert(i)
+            }
+        }
+        // Any lines appended beyond the original stable length are also volatile
+        if lines.len() > prev.len() {
+            for i in prev.len()..lines.len() {
+                let _ = h.volatile_indices.insert(i)
+            }
+        }
+    }
+
+    // 2. Static heuristic scan catches Turn-1 timestamps, UUIDs, request markers immediately
+    for i in 0..lines.len() {
+        if line_is_volatile(lines[i]) {
+            let _ = h.volatile_indices.insert(i)
+        }
+    }
+
+    // 3. Partition lines into stable PinnedPrefix vs volatile Ephemeral
+    let pinned: Vec<str> = []
+    let ephemeral: Vec<str> = []
+    for i in 0..lines.len() {
+        if h.volatile_indices.contains(i) {
+            ephemeral.push(lines[i].clone())
+        } else {
+            pinned.push(lines[i].clone())
+        }
+    }
+
+    h.prev_lines = .Some(lines.clone())
+    h.total_lines_healed += ephemeral.len()
+
+    let pinned_text = join_lines(pinned)
+    let ephemeral_text = join_lines(ephemeral)
+
+    // Compute canonical ctxir stable_prefix_hash over the healed frame
+    let blocks: Vec<zapd.ir.ContextBlock> = []
+    if !pinned_text.is_empty() {
+        blocks.push(zapd.ir.ContextBlock {
+            id: "sys"
+            stratum: .PinnedPrefix
+            payload: .Text { text: pinned_text.clone() }
+            cache_breakpoint: true
+        })
+    }
+    if !ephemeral_text.is_empty() {
+        blocks.push(zapd.ir.ContextBlock {
+            id: "healed-volatile"
+            stratum: .Ephemeral
+            payload: .Text { text: ephemeral_text.clone() }
+            cache_breakpoint: false
+        })
+    }
+    let frame = zapd.ir.ContextFrame { blocks, memory_ordering: .PreserveOrder }
+
+    HealedPrompt {
+        pinned_text
+        ephemeral_text
+        healed_line_count: ephemeral.len()
+        total_line_count: lines.len()
+        stable_prefix_hash: frame.stable_prefix_hash()
+        turns_observed: h.turns_observed
+    }
+}
+
+/// Heal all `PinnedPrefix` blocks inside a `ContextFrame`, relocating volatile lines
+/// into an `Ephemeral` block while preserving all other strata verbatim.
+pub fn PrefixDiffHealer.heal_frame(mut h: PrefixDiffHealer, frame: zapd.ir.ContextFrame) -> (zapd.ir.ContextFrame, u64) {
+    let out_blocks: Vec<zapd.ir.ContextBlock> = []
+    let relocated_chunks: Vec<str> = []
+    let healed_count: u64 = 0
+
+    let ordered = frame.ordered_blocks()
+    for i in 0..ordered.len() {
+        let b = ordered[i]
+        if b.stratum == .PinnedPrefix {
+            let healed = h.heal_system_prompt(b.draft_text())
+            healed_count += healed.healed_line_count
+            if !healed.ephemeral_text.is_empty() {
+                relocated_chunks.push(healed.ephemeral_text)
+            }
+            out_blocks.push(zapd.ir.ContextBlock {
+                id: b.id.clone()
+                stratum: .PinnedPrefix
+                payload: .Text { text: healed.pinned_text }
+                cache_breakpoint: b.cache_breakpoint
+            })
+        } else {
+            out_blocks.push(b.clone())
+        }
+    }
+
+    if !relocated_chunks.is_empty() {
+        let combined = join_lines(relocated_chunks)
+        out_blocks.push(zapd.ir.ContextBlock {
+            id: "healed-volatile"
+            stratum: .Ephemeral
+            payload: .Text { text: combined }
+            cache_breakpoint: false
+        })
+    }
+
+    (zapd.ir.ContextFrame { blocks: out_blocks, memory_ordering: frame.memory_ordering }, healed_count)
+}

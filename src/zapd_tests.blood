@@ -387,7 +387,7 @@ test "verify: property proof of Mode 2 MicroHead bounded weights and exact singl
 test "stdio: persistent NDJSON worker dispatches ingest, propose, commit, metrics, and quit" {
     let eng = zapd.engine.ZapEngine.new(zapd.controller.ZapConfig {})
     let (ok1, r1) = zapd.stdio_worker.dispatch_ndjson_line(mut eng, "{\"op\":\"health\"}")
-    assert ok1 && r1.contains("0.7.0")
+    assert ok1 && r1.contains("0.8.0")
 
     let (ok2, r2) = zapd.stdio_worker.dispatch_ndjson_line(
         mut eng,
@@ -487,5 +487,167 @@ test "verify: property proof of utf8_safe_prefix_len never splitting any UTF-8 s
         if safe > cut { return false }
         let check = try std.text.from_utf8_slice(raw.view_of()[0..safe])
         check.is_ok()
+    }
+}
+
+test "lint: detects timestamps, UUIDs, request markers, unordered RAG, and missing breakpoints" {
+    let f = zapd.ir.ContextFrame.new()
+    f.push_block(zapd.ir.ContextBlock.pinned_prefix(
+        "sys",
+        "You are an engineer.\nCurrent time: 2026-12-26T22:15:00Z\nSession: 550e8400-e29b-41d4-a716-446655440000\nrequest_id=req-42",
+    )?)?
+    f.push_block(zapd.ir.ContextBlock.memory_slice("m1", "doc 1", .None)?)?
+    f.push_block(zapd.ir.ContextBlock.memory_slice("m2", "doc 2", .None)?)?
+    f.push_block(zapd.ir.ContextBlock.turn("t1", .User, "hello", .None, .None)?)?
+
+    let rep = zapd.lint.lint_frame(f)
+    assert rep.has_errors()
+    assert rep.count_severity(.Error) >= 1
+    assert rep.count_severity(.Warning) >= 2
+    assert rep.count_severity(.Info) >= 2
+    assert rep.to_json().contains("volatile_timestamp_in_stable_stratum")
+}
+
+test "lint: zero-regex PrefixDiffHealer locks stable_prefix_hash across mutating header lines" {
+    let healer = zapd.lint.PrefixDiffHealer.new()
+    let p1 = "You are a systems architect.\nGit dirty files: 3\nAlways output valid JSON.\nCurrent time: 2026-12-26T10:00:00Z"
+    let p2 = "You are a systems architect.\nGit dirty files: 7\nAlways output valid JSON.\nCurrent time: 2026-12-26T10:01:00Z"
+    let p3 = "You are a systems architect.\nGit dirty files: 12\nAlways output valid JSON.\nCurrent time: 2026-12-26T10:02:00Z"
+
+    let h1 = healer.heal_system_prompt(p1)
+    assert h1.healed_line_count == 1
+    let h2 = healer.heal_system_prompt(p2)
+    assert h2.healed_line_count == 2
+    let h3 = healer.heal_system_prompt(p3)
+    assert h3.healed_line_count == 2
+    // Once dynamic diff identifies line 1 ("Git dirty files: N"), turns 2 and 3 have 100% IDENTICAL prefix hashes!
+    assert h2.stable_prefix_hash == h3.stable_prefix_hash
+    assert !h3.pinned_text.contains("Git dirty files")
+    assert h3.ephemeral_text.contains("Git dirty files: 12")
+}
+
+test "verify: property proof of PrefixDiffHealer locking stable_prefix_hash under random header mutations" {
+    verify.property(seed: 2040, trials: 100) { mut t =>
+        let healer = zapd.lint.PrefixDiffHealer.new()
+        let v1 = t.uint_span(1, 9999)
+        let v2 = v1 + t.uint_span(1, 999)
+        let v3 = v2 + t.uint_span(1, 999)
+        let p1 = "Static rule A\nDynamic counter=${v1}\nStatic rule B\nCustom nonce=${v1}"
+        let p2 = "Static rule A\nDynamic counter=${v2}\nStatic rule B\nCustom nonce=${v2}"
+        let p3 = "Static rule A\nDynamic counter=${v3}\nStatic rule B\nCustom nonce=${v3}"
+        let _ = healer.heal_system_prompt(p1)
+        let h2 = healer.heal_system_prompt(p2)
+        let h3 = healer.heal_system_prompt(p3)
+        h2.stable_prefix_hash == h3.stable_prefix_hash && h3.pinned_text == "Static rule A\nStatic rule B"
+    }
+}
+
+test "budget: prefix-safe compaction preserves PinnedPrefix and meets token ceiling" {
+    let f = zapd.ir.ContextFrame.new()
+    f.push_block(zapd.ir.ContextBlock.pinned_prefix("sys", "You are a concise coding assistant.")?)?
+    f.push_block(zapd.ir.ContextBlock.memory_slice("mem-1", "Retrieved spec about ZapD.", .None)?)?
+    f.push_block(zapd.ir.ContextBlock.turn("t1", .Tool, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", .Some("call-1"), .Some("read_file"))?)?
+    f.push_block(zapd.ir.ContextBlock.turn("t2", .User, "Explain the first tool output in detail please.", .None, .None)?)?
+    f.push_block(zapd.ir.ContextBlock.turn("t3", .Assistant, "Here is a very long explanation covering all lines of the code base in great detail.", .None, .None)?)?
+    f.push_block(zapd.ir.ContextBlock.turn("t4", .User, "Final short question?", .None, .None)?)?
+
+    let orig_stable = f.stable_prefix_hash()
+    let pol = zapd.budget.BudgetPolicy { max_tokens: .Some(110), max_cost_micro_usd: .None, min_recent_turns: 1, protect_pinned_prefix: true }
+    let res = zapd.budget.compact_frame(f, pol, .TruncateToolOutputs { max_tool_output_chars: 32, keep_recent: 1 })
+    assert res.within_budget
+    assert res.after_tokens <= 110
+    assert res.tokens_saved > 0
+    // Stable prefix hash (PinnedPrefix + MemorySlice) is 100% preserved!
+    assert res.frame.stable_prefix_hash() == orig_stable
+    assert res.preserved_prefix_blocks >= 2
+}
+
+test "budget: sub-agent slicing preserves shared prefix and EscalationRouter fuses ZapD hints" {
+    let parent = zapd.ir.ContextFrame.new()
+    parent.push_block(zapd.ir.ContextBlock.pinned_prefix("sys", "Core workspace instructions for ZapD.")?)?
+    parent.push_block(zapd.ir.ContextBlock.memory_slice("m1", "Architecture notes on ctxir.", .None)?)?
+    parent.push_block(zapd.ir.ContextBlock.turn("u1", .User, "Long history turn 1 with lots of extra context.", .None, .None)?)?
+    parent.push_block(zapd.ir.ContextBlock.turn("a1", .Assistant, "Long assistant turn 1 with code dumps.", .None, .None)?)?
+
+    let sp = zapd.budget.SlicePolicy {
+        inherit_through: .MemorySlice
+        recent_turns: 0
+        task_prompt: .Some("Verify hash parity.")
+        task_block_id: "sub-task"
+        preserve_ephemeral: false
+        max_tokens: .None
+    }
+    let slice_rep = zapd.budget.slice_for_subagent(parent, sp)
+    assert slice_rep.prefix_cache_preserved
+    assert slice_rep.shared_prefix_blocks == 2
+    assert slice_rep.frame.stable_prefix_hash() == parent.stable_prefix_hash()
+
+    // Test EscalationRouter fused with ZapD's EscalationHint
+    let cands: Vec<zapd.budget.ModelCandidate> = [
+        zapd.budget.ModelCandidate { name: "local-lfm3-2b", tier: .Fast, pricing: zapd.budget.PricingMicroUsd.local_free(), max_context_tokens: 32_768 },
+        zapd.budget.ModelCandidate { name: "sonnet-balanced", tier: .Balanced, pricing: zapd.budget.PricingMicroUsd.anthropic_sonnet(), max_context_tokens: 200_000 },
+        zapd.budget.ModelCandidate { name: "frontier-763b", tier: .Frontier, pricing: zapd.budget.PricingMicroUsd.openai_gpt5(), max_context_tokens: 200_000 },
+    ]
+    let router = zapd.budget.EscalationRouter.new(move cands, zapd.budget.EscalationPolicy {
+        warm_cache_stickiness_milli: 750
+        max_run_cost_micro_usd: 500_000
+        deescalate_after_good_steps: 2
+    })
+    // ContractBlock with 90% warm cache -> holds fast tier via warm-cache hysteresis
+    let d1 = router.route_step(.ContractBlock, 2000, 900)
+    assert d1.chosen_tier == .Fast && d1.kept_warm_cache
+    // Sustained stall -> EscalateModel spills over to Balanced tier!
+    let d2 = router.route_step(.EscalateModel, 2000, 900)
+    assert d2.escalated && d2.chosen_tier == .Balanced && d2.chosen_model == "sonnet-balanced"
+    // Two consecutive StayFast steps -> de-escalates back to Fast!
+    let _ = router.route_step(.StayFast, 2000, 900)
+    let d4 = router.route_step(.StayFast, 2000, 900)
+    assert d4.deescalated && d4.chosen_tier == .Fast
+}
+
+test "server + stdio: /ctx/lint, /ctx/heal, and /ctx/compact endpoints work end-to-end" {
+    let eng = zapd.engine.ZapEngine.new(zapd.controller.ZapConfig {})
+    let r_lint = zapd.server.handle_request(mut eng, "POST", "/ctx/lint", "{\"pinned_prefix\":\"System prompt 2026-12-26T12:00:00Z\"}")
+    assert r_lint.status_code == 200
+    assert r_lint.body.contains("\"clean\":false")
+
+    let (_, h1) = zapd.stdio_worker.dispatch_ndjson_line(mut eng, "{\"op\":\"heal\",\"system_prompt\":\"Rule 1\\nStep 1 of 5\"}")
+    let (_, h2) = zapd.stdio_worker.dispatch_ndjson_line(mut eng, "{\"op\":\"heal\",\"system_prompt\":\"Rule 1\\nStep 2 of 5\"}")
+    assert h1.contains("\"healed_line_count\":1")
+    assert h2.contains("\"healed_line_count\":1")
+
+    let (_, c1) = zapd.stdio_worker.dispatch_ndjson_line(mut eng, "{\"op\":\"compact\",\"pinned_prefix\":\"Sys\",\"turns\":[\"turn one long text\",\"turn two long text\",\"turn three\"],\"max_tokens\":60,\"keep_recent\":1}")
+    assert c1.contains("\"within_budget\":true")
+
+    let (_, s1) = zapd.stdio_worker.dispatch_ndjson_line(mut eng, "{\"op\":\"slice\",\"pinned_prefix\":\"Sys\",\"memory_slice\":\"Doc\",\"turns\":[\"old turn\"],\"task_prompt\":\"Subtask\"}")
+    assert s1.contains("\"prefix_cache_preserved\":true")
+
+    let (_, rt1) = zapd.stdio_worker.dispatch_ndjson_line(mut eng, "{\"op\":\"route\",\"escalation_hint\":\"escalate_model\",\"frame_tokens\":1024,\"prefix_hit_milli\":800}")
+    assert rt1.contains("\"escalated\":true")
+}
+
+test "verify: property proof of compact_frame preserving PinnedPrefix hash and monotonic stratum order" {
+    verify.property(seed: 2041, trials: 100) { mut t =>
+        let f = zapd.ir.ContextFrame.new()
+        if (try zapd.ir.ContextBlock.pinned_prefix("sys", "Immutable system prompt for ZapD.")).ok() is .Some(pb) {
+            let _ = try f.push_block(move pb)
+        }
+        let n_turns = t.uint_span(2, 8)
+        for i in 0..n_turns {
+            let payload = "Turn ${i} payload data repeated repeated repeated repeated."
+            if (try zapd.ir.ContextBlock.turn("t-${i}", .User, payload, .None, .None)).ok() is .Some(tb) {
+                let _ = try f.push_block(move tb)
+            }
+        }
+        let orig_prefix = f.stable_prefix_hash()
+        let max_tok = t.uint_span(40, 120)
+        let pol = zapd.budget.BudgetPolicy { max_tokens: .Some(max_tok), max_cost_micro_usd: .None, min_recent_turns: 1, protect_pinned_prefix: true }
+        let res = zapd.budget.compact_frame(f, pol, .DropOldestTurns { keep_recent: 1 })
+        if res.frame.stable_prefix_hash() != orig_prefix { return false }
+        let ordered = res.frame.ordered_blocks()
+        for k in 1..ordered.len() {
+            if ordered[k].stratum.rank() < ordered[k - 1].stratum.rank() { return false }
+        }
+        true
     }
 }

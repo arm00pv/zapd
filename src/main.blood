@@ -27,9 +27,27 @@ priv fn has_flag(args: [str], flag: str) -> bool {
     false
 }
 
+priv fn close_fd_quiet(move fd: std.os.Fd) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.close(move fd) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("zapd: close failed")
+    }
+}
+
+priv fn read_text_file(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, zapd.ir.IrError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer close_fd_quiet(move fd)
+    let fsize = std.sys.Fs.size(fd)?
+    let to_read = std.num.min(fsize, 1_048_576u64)
+    let buf = std.bytes.Bytes.with_capacity(to_read)
+    let _ = std.sys.Fs.read_at(fd, 0, to_read, mut buf)?
+    buf.to_str() catch {
+        std.Malformed { .. } => fail zapd.ir.IrError.InvalidJson { msg: "non-utf8 prompt file" }
+    }
+}
+
 priv fn run_bench(as_json: bool) needs { std.sys.Stdio } fails { std.sys.IoError, zapd.ir.IrError } {
     if !as_json {
-        print_line("ZapD v0.7.0 (Blood Native) -- Universal Block-Parallel Decoder + ctxir 5-Strata IR")?
+        print_line("ZapD v0.8.0 (Blood Native) -- Universal Block-Parallel Decoder + ctxir 5-Strata IR")?
         print_line("==================================================================================")?
     }
 
@@ -103,7 +121,7 @@ priv fn run_bench(as_json: bool) needs { std.sys.Stdio } fails { std.sys.IoError
 
     if as_json {
         let out = std.bytes.Bytes.with_capacity(512)
-        out.push_str("{\"version\":\"0.7.0\",\"stable_prefix_hash\":")
+        out.push_str("{\"version\":\"0.8.0\",\"stable_prefix_hash\":")
         zapd.ir.push_json_str(mut out, h1)
         out.push_str(",\"prefix_reuse_pct\":")
         out.push_u64(hit_pct)
@@ -152,7 +170,54 @@ pub fn main() -> u8 {
         let as_json = has_flag(args, "--json")
         let res = try {
             if cmd == "version" || cmd == "--version" {
-                print_line("zapd 0.7.0 (Blood native universal block-parallel speculative decoder + ctxir IR)")?
+                print_line("zapd 0.8.0 (Blood native universal block-parallel speculative decoder + ctxir IR)")?
+            } else if cmd == "lint" {
+                if args.len() < 2 {
+                    print_line("usage: zapd lint <prompt-file> [--json]  |  zapd lint --text <prompt> [--json]")?
+                    return 2
+                }
+                let text: str = if args[1] == "--text" && args.len() >= 3 {
+                    args[2].clone()
+                } else {
+                    read_text_file(args[1])?
+                }
+                let f = zapd.ir.ContextFrame.new()
+                f.push_block(zapd.ir.ContextBlock.pinned_prefix("sys", text)?)?
+                let rep = zapd.lint.lint_frame(f)
+                if as_json {
+                    print_line(rep.to_json())?
+                } else if rep.is_clean() {
+                    print_line("ok: 0 cache-bust findings (stable_prefix_hash=${f.stable_prefix_hash()})")?
+                } else {
+                    print_line("ZapD Cache-Bust Lint: ${rep.findings.len()} finding(s) (${rep.count_severity(.Error)} error, ${rep.count_severity(.Warning)} warning)")?
+                    for fi in 0..rep.findings.len() {
+                        let item = rep.findings[fi]
+                        print_line("  [${item.severity.as_str()}] ${item.code.as_str()}: ${item.message}")?
+                        print_line("    suggestion: ${item.suggestion}")?
+                    }
+                }
+                if rep.has_errors() && has_flag(args, "--strict") {
+                    return 1
+                }
+            } else if cmd == "heal" {
+                if args.len() < 2 {
+                    print_line("usage: zapd heal <prompt-file-1> [prompt-file-2] [--json]")?
+                    return 2
+                }
+                let healer = zapd.lint.PrefixDiffHealer.new()
+                let t1 = read_text_file(args[1])?
+                let h_res = healer.heal_system_prompt(t1)
+                if args.len() >= 3 && args[2] != "--json" {
+                    let t2 = read_text_file(args[2])?
+                    h_res = healer.heal_system_prompt(t2)
+                }
+                if as_json {
+                    print_line(h_res.to_json())?
+                } else {
+                    print_line("ZapD PrefixDiffHealer (turns=${h_res.turns_observed})")?
+                    print_line("  Healed volatile lines : ${h_res.healed_line_count}/${h_res.total_line_count}")?
+                    print_line("  Stable prefix hash    : ${h_res.stable_prefix_hash}")?
+                }
             } else if cmd == "inspect" {
                 if args.len() < 2 {
                     print_line("usage: zapd inspect <model.gguf> [--batch-size N] [--json]")?

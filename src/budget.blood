@@ -1,0 +1,718 @@
+namespace zapd.budget
+
+// Prefix-Cache-Safe Token/Cost Budget Enforcement, Compaction, Sub-Agent Slicing,
+// and Adaptive EscalationRouter fused directly with ZapD's live EscalationHint!
+//
+// All currency accounting uses exact integer micro-USD (1_000_000 micro-USD = $1.00)
+// to guarantee zero floating-point drift across multi-turn agent loops.
+
+@derive(Copy, Eq, Show)
+pub struct PricingMicroUsd {
+    /// Uncached input token price in micro-USD per 1,000,000 tokens (e.g. 3_000_000 = $3.00/M).
+    pub input_per_m_micro: u64
+    /// Cached prefix input price in micro-USD per 1,000,000 tokens (e.g. 300_000 = $0.30/M).
+    pub cached_input_per_m_micro: u64
+    /// Minimum prefix token length required by provider to bill at cached rate.
+    pub min_cache_tokens: u64
+}
+
+pub fn PricingMicroUsd.anthropic_sonnet() -> PricingMicroUsd {
+    PricingMicroUsd {
+        input_per_m_micro: 3_000_000
+        cached_input_per_m_micro: 300_000
+        min_cache_tokens: 1024
+    }
+}
+
+pub fn PricingMicroUsd.openai_gpt5() -> PricingMicroUsd {
+    PricingMicroUsd {
+        input_per_m_micro: 2_500_000
+        cached_input_per_m_micro: 250_000
+        min_cache_tokens: 1024
+    }
+}
+
+pub fn PricingMicroUsd.local_free() -> PricingMicroUsd {
+    PricingMicroUsd {
+        input_per_m_micro: 0
+        cached_input_per_m_micro: 0
+        min_cache_tokens: 0
+    }
+}
+
+pub fn PricingMicroUsd.cost_micro_usd(p: PricingMicroUsd, cached_tokens: u64, uncached_tokens: u64) -> u64 {
+    let cached_cost = (cached_tokens * p.cached_input_per_m_micro) / 1_000_000
+    let uncached_cost = (uncached_tokens * p.input_per_m_micro) / 1_000_000
+    cached_cost + uncached_cost
+}
+
+@derive(Copy, Eq, Show)
+pub struct BudgetPolicy {
+    pub max_tokens: Option<u64> = .None
+    pub max_cost_micro_usd: Option<u64> = .None
+    pub min_recent_turns: u64 = 2
+    /// When true (default), PinnedPrefix and ToolSet are never dropped or mutated during compaction.
+    pub protect_pinned_prefix: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub enum BudgetViolation {
+    TotalTokensExceeded { actual: u64, limit: u64 }
+    CostExceeded { actual_micro_usd: u64, limit_micro_usd: u64 }
+}
+
+@derive(Eq, Show)
+pub struct BudgetCheck {
+    pub estimated_tokens: u64
+    pub cached_prefix_tokens: u64
+    pub uncached_tokens: u64
+    pub estimated_cost_micro_usd: u64
+    pub within_budget: bool
+    pub violations: Vec<BudgetViolation>
+}
+
+pub fn frame_estimated_tokens(frame: zapd.ir.ContextFrame) -> u64 {
+    let chain = frame.prefix_chain()
+    if chain.is_empty() { 0 } else { chain[chain.len() - 1].cumulative_tokens }
+}
+
+/// Evaluate whether `frame` satisfies `policy` under `pricing`, crediting shared KV-cache prefix
+/// tokens against `cached_baseline` when provided.
+pub fn check_budget(
+    frame: zapd.ir.ContextFrame,
+    policy: BudgetPolicy,
+    pricing: PricingMicroUsd,
+    cached_baseline: Option<zapd.ir.ContextFrame>,
+) -> BudgetCheck {
+    let chain = frame.prefix_chain()
+    let estimated_tokens: u64 = if chain.is_empty() { 0 } else { chain[chain.len() - 1].cumulative_tokens }
+
+    let raw_cached: u64 = match cached_baseline {
+        .Some(base) => {
+            let cmp = zapd.ir.compare_prefix_chains(base.prefix_chain(), chain)
+            std.num.min(cmp.matched_tokens, estimated_tokens)
+        }
+        .None => 0
+    }
+    let cached_prefix_tokens: u64 = if raw_cached >= pricing.min_cache_tokens { raw_cached } else { 0 }
+    let uncached_tokens = if estimated_tokens >= cached_prefix_tokens {
+        estimated_tokens - cached_prefix_tokens
+    } else {
+        0
+    }
+    let estimated_cost_micro_usd = pricing.cost_micro_usd(cached_prefix_tokens, uncached_tokens)
+
+    let violations: Vec<BudgetViolation> = []
+    if policy.max_tokens is .Some(limit) && estimated_tokens > limit {
+        violations.push(.TotalTokensExceeded { actual: estimated_tokens, limit })
+    }
+    if policy.max_cost_micro_usd is .Some(limit_u) && estimated_cost_micro_usd > limit_u {
+        violations.push(.CostExceeded { actual_micro_usd: estimated_cost_micro_usd, limit_micro_usd: limit_u })
+    }
+
+    BudgetCheck {
+        estimated_tokens
+        cached_prefix_tokens
+        uncached_tokens
+        estimated_cost_micro_usd
+        within_budget: violations.is_empty()
+        violations
+    }
+}
+
+// ============================================================================
+// Prefix-Cache-Safe Compaction
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum CompactionStrategy {
+    DropOldestTurns { keep_recent: u64 }
+    TruncateToolOutputs { max_tool_output_chars: u64, keep_recent: u64 }
+    SummarizeOldestTurns { keep_recent: u64, summary_block_id: str, max_summary_chars: u64 }
+    PruneMemoryThenTurns { keep_recent_turns: u64 }
+}
+
+@derive(Eq, Show)
+pub struct CompactionResult {
+    pub frame: zapd.ir.ContextFrame
+    pub before_tokens: u64
+    pub after_tokens: u64
+    pub tokens_saved: u64
+    pub dropped_block_ids: Vec<str>
+    pub truncated_block_ids: Vec<str>
+    pub preserved_prefix_blocks: u64
+    pub preserved_prefix_ratio_milli: u64
+    pub within_budget: bool
+}
+
+pub fn CompactionResult.to_json(r: CompactionResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"before_tokens\":")
+    out.push_u64(r.before_tokens)
+    out.push_str(",\"after_tokens\":")
+    out.push_u64(r.after_tokens)
+    out.push_str(",\"tokens_saved\":")
+    out.push_u64(r.tokens_saved)
+    out.push_str(",\"dropped_count\":")
+    out.push_u64(r.dropped_block_ids.len())
+    out.push_str(",\"truncated_count\":")
+    out.push_u64(r.truncated_block_ids.len())
+    out.push_str(",\"preserved_prefix_blocks\":")
+    out.push_u64(r.preserved_prefix_blocks)
+    out.push_str(",\"preserved_prefix_ratio_milli\":")
+    out.push_u64(r.preserved_prefix_ratio_milli)
+    out.push_str(",\"stable_prefix_hash\":")
+    zapd.ir.push_json_str(mut out, r.frame.stable_prefix_hash())
+    out.push_str(",\"within_budget\":")
+    if r.within_budget { out.push_str("true") } else { out.push_str("false") }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+priv fn truncate_utf8_safe(text: str, max_bytes: u64) -> str {
+    let raw = std.bytes.of_str(text)
+    let v = raw.view_of()
+    if v.len() <= max_bytes {
+        return text.clone()
+    }
+    let safe = zapd.byte_align.utf8_safe_prefix_len(v[0..max_bytes])
+    let buf = std.bytes.Bytes.with_capacity(safe)
+    buf.push_bytes(v[0..safe])
+    let prefix = buf.to_str() ?? ""
+    "${prefix}...[truncated]"
+}
+
+priv fn build_turn_digest(dropped_turns: [zapd.ir.ContextBlock], max_chars: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(std.num.min(max_chars + 64, 2048u64))
+    out.push_str("[Compacted history of ")
+    out.push_u64(dropped_turns.len())
+    out.push_str(" prior turns]\n")
+    for i in 0..dropped_turns.len() {
+        let b = dropped_turns[i]
+        let snippet = truncate_utf8_safe(b.draft_text(), 96)
+        out.push_str("- ")
+        out.push_str(b.id)
+        out.push_str(": ")
+        out.push_str(snippet)
+        out.push_byte('\n')
+        if out.len() >= max_chars { break }
+    }
+    truncate_utf8_safe(out.to_str() ?? "", max_chars)
+}
+
+priv fn rebuild_frame(blocks: [zapd.ir.ContextBlock], ordering: zapd.ir.MemoryOrdering) -> zapd.ir.ContextFrame {
+    let kept: Vec<zapd.ir.ContextBlock> = Vec.with_capacity(blocks.len())
+    for i in 0..blocks.len() {
+        kept.push(blocks[i].clone())
+    }
+    zapd.ir.ContextFrame { blocks: kept, memory_ordering: ordering }
+}
+
+/// Deterministically compact `frame` to satisfy `policy.max_tokens` while keeping
+/// `PinnedPrefix` and `ToolSet` 100% cache-warm (`protect_pinned_prefix = true`).
+pub fn compact_frame(
+    frame: zapd.ir.ContextFrame,
+    policy: BudgetPolicy,
+    strategy: CompactionStrategy,
+) -> CompactionResult {
+    let before_chain = frame.prefix_chain()
+    let before_tokens: u64 = if before_chain.is_empty() { 0 } else { before_chain[before_chain.len() - 1].cumulative_tokens }
+    let limit = policy.max_tokens ?? std.u64.MAX
+
+    let ordered = frame.ordered_blocks()
+    let dropped_ids: Vec<str> = []
+    let truncated_ids: Vec<str> = []
+
+    if before_tokens <= limit {
+        return CompactionResult {
+            frame: frame.clone()
+            before_tokens
+            after_tokens: before_tokens
+            tokens_saved: 0
+            dropped_block_ids: dropped_ids
+            truncated_block_ids: truncated_ids
+            preserved_prefix_blocks: ordered.len()
+            preserved_prefix_ratio_milli: 1000
+            within_budget: true
+        }
+    }
+
+    // Partition blocks by stratum while preserving order
+    let pinned_and_tools: Vec<zapd.ir.ContextBlock> = []
+    let memories: Vec<zapd.ir.ContextBlock> = []
+    let turns: Vec<zapd.ir.ContextBlock> = []
+    let ephemerals: Vec<zapd.ir.ContextBlock> = []
+
+    for i in 0..ordered.len() {
+        let b = ordered[i]
+        match b.stratum {
+            .PinnedPrefix | .ToolSet => pinned_and_tools.push(b.clone())
+            .MemorySlice => memories.push(b.clone())
+            .Turn => turns.push(b.clone())
+            .Ephemeral => ephemerals.push(b.clone())
+        }
+    }
+
+    let current_tokens = before_tokens
+
+    match strategy {
+        .TruncateToolOutputs { max_tool_output_chars, keep_recent } => {
+            let keep = std.num.max(keep_recent, policy.min_recent_turns)
+            let eligible = if turns.len() > keep { turns.len() - keep } else { 0 }
+            for i in 0..eligible {
+                if current_tokens <= limit { break }
+                match turns[i].payload {
+                    .Message { role, content, tool_call_id, name } => {
+                        if role == .Tool && content.len() > max_tool_output_chars {
+                            let old_tok = zapd.ir.estimate_tokens(turns[i].canonical_json().len())
+                            let short = truncate_utf8_safe(content, max_tool_output_chars)
+                            if (try zapd.ir.ContextBlock.turn(turns[i].id, role, short, tool_call_id.clone(), name.clone())).ok() is .Some(nb) {
+                                let new_tok = zapd.ir.estimate_tokens(nb.canonical_json().len())
+                                truncated_ids.push(turns[i].id.clone())
+                                let _ = std.mem.replace(mut turns[i], move nb)
+                                if old_tok > new_tok {
+                                    current_tokens = if current_tokens > (old_tok - new_tok) {
+                                        current_tokens - (old_tok - new_tok)
+                                    } else {
+                                        0
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            // Fallback: drop oldest turns if still over budget
+            let kept_turns: Vec<zapd.ir.ContextBlock> = []
+            for i in 0..turns.len() {
+                let remaining = turns.len() - i
+                if current_tokens > limit && remaining > keep {
+                    let t_tok = zapd.ir.estimate_tokens(turns[i].canonical_json().len())
+                    dropped_ids.push(turns[i].id.clone())
+                    current_tokens = if current_tokens > t_tok { current_tokens - t_tok } else { 0 }
+                } else {
+                    kept_turns.push(turns[i].clone())
+                }
+            }
+            turns = kept_turns
+        }
+        .PruneMemoryThenTurns { keep_recent_turns } => {
+            let kept_mem: Vec<zapd.ir.ContextBlock> = []
+            for i in 0..memories.len() {
+                if current_tokens > limit {
+                    let m_tok = zapd.ir.estimate_tokens(memories[i].canonical_json().len())
+                    dropped_ids.push(memories[i].id.clone())
+                    current_tokens = if current_tokens > m_tok { current_tokens - m_tok } else { 0 }
+                } else {
+                    kept_mem.push(memories[i].clone())
+                }
+            }
+            memories = kept_mem
+
+            let keep = std.num.max(keep_recent_turns, policy.min_recent_turns)
+            let kept_turns: Vec<zapd.ir.ContextBlock> = []
+            for i in 0..turns.len() {
+                let remaining = turns.len() - i
+                if current_tokens > limit && remaining > keep {
+                    let t_tok = zapd.ir.estimate_tokens(turns[i].canonical_json().len())
+                    dropped_ids.push(turns[i].id.clone())
+                    current_tokens = if current_tokens > t_tok { current_tokens - t_tok } else { 0 }
+                } else {
+                    kept_turns.push(turns[i].clone())
+                }
+            }
+            turns = kept_turns
+        }
+        .SummarizeOldestTurns { keep_recent, summary_block_id, max_summary_chars } => {
+            let keep = std.num.max(keep_recent, policy.min_recent_turns)
+            let dropped_turns: Vec<zapd.ir.ContextBlock> = []
+            let kept_turns: Vec<zapd.ir.ContextBlock> = []
+            for i in 0..turns.len() {
+                let remaining = turns.len() - i
+                if current_tokens > limit && remaining > keep {
+                    let t_tok = zapd.ir.estimate_tokens(turns[i].canonical_json().len())
+                    dropped_ids.push(turns[i].id.clone())
+                    dropped_turns.push(turns[i].clone())
+                    current_tokens = if current_tokens > t_tok { current_tokens - t_tok } else { 0 }
+                } else {
+                    kept_turns.push(turns[i].clone())
+                }
+            }
+            if !dropped_turns.is_empty() {
+                let digest = build_turn_digest(dropped_turns, max_summary_chars)
+                let rebuilt: Vec<zapd.ir.ContextBlock> = []
+                if (try zapd.ir.ContextBlock.turn(summary_block_id, .Assistant, digest, .None, .None)).ok() is .Some(sb) {
+                    rebuilt.push(move sb)
+                }
+                for j in 0..kept_turns.len() {
+                    rebuilt.push(kept_turns[j].clone())
+                }
+                turns = rebuilt
+            } else {
+                turns = kept_turns
+            }
+        }
+        .DropOldestTurns { keep_recent } => {
+            let keep = std.num.max(keep_recent, policy.min_recent_turns)
+            let kept_turns: Vec<zapd.ir.ContextBlock> = []
+            for i in 0..turns.len() {
+                let remaining = turns.len() - i
+                if current_tokens > limit && remaining > keep {
+                    let t_tok = zapd.ir.estimate_tokens(turns[i].canonical_json().len())
+                    dropped_ids.push(turns[i].id.clone())
+                    current_tokens = if current_tokens > t_tok { current_tokens - t_tok } else { 0 }
+                } else {
+                    kept_turns.push(turns[i].clone())
+                }
+            }
+            turns = kept_turns
+        }
+    }
+
+    // Assemble compacted frame preserving stratum order: PinnedPrefix+ToolSet -> Memory -> Turn -> Ephemeral
+    let final_blocks: Vec<zapd.ir.ContextBlock> = []
+    for i in 0..pinned_and_tools.len() { final_blocks.push(pinned_and_tools[i].clone()) }
+    for i in 0..memories.len() { final_blocks.push(memories[i].clone()) }
+    for i in 0..turns.len() { final_blocks.push(turns[i].clone()) }
+    for i in 0..ephemerals.len() { final_blocks.push(ephemerals[i].clone()) }
+
+    let compacted = rebuild_frame(final_blocks, frame.memory_ordering)
+    let after_chain = compacted.prefix_chain()
+    let after_tokens: u64 = if after_chain.is_empty() { 0 } else { after_chain[after_chain.len() - 1].cumulative_tokens }
+    let cmp = zapd.ir.compare_prefix_chains(before_chain, after_chain)
+    let ratio_milli = (cmp.prefix_hit_ratio * 1000.0).to_u64()
+    let saved = if before_tokens > after_tokens { before_tokens - after_tokens } else { 0 }
+
+    CompactionResult {
+        frame: compacted
+        before_tokens
+        after_tokens
+        tokens_saved: saved
+        dropped_block_ids: dropped_ids
+        truncated_block_ids: truncated_ids
+        preserved_prefix_blocks: cmp.matched_blocks
+        preserved_prefix_ratio_milli: std.num.min(1000u64, ratio_milli)
+        within_budget: after_tokens <= limit
+    }
+}
+
+// ============================================================================
+// Prefix-Cache-Safe Sub-Agent Slicing
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct SlicePolicy {
+    pub inherit_through: zapd.ir.Stratum = .MemorySlice
+    pub recent_turns: u64 = 0
+    pub task_prompt: Option<str> = .None
+    pub task_block_id: str = "subagent-task"
+    pub preserve_ephemeral: bool = false
+    pub max_tokens: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct SliceReport {
+    pub frame: zapd.ir.ContextFrame
+    pub parent_tokens: u64
+    pub slice_tokens: u64
+    pub tokens_saved: u64
+    pub shared_prefix_blocks: u64
+    pub shared_prefix_tokens: u64
+    pub prefix_cache_preserved: bool
+}
+
+pub fn SliceReport.to_json(r: SliceReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"parent_tokens\":")
+    out.push_u64(r.parent_tokens)
+    out.push_str(",\"slice_tokens\":")
+    out.push_u64(r.slice_tokens)
+    out.push_str(",\"tokens_saved\":")
+    out.push_u64(r.tokens_saved)
+    out.push_str(",\"shared_prefix_blocks\":")
+    out.push_u64(r.shared_prefix_blocks)
+    out.push_str(",\"shared_prefix_tokens\":")
+    out.push_u64(r.shared_prefix_tokens)
+    out.push_str(",\"stable_prefix_hash\":")
+    zapd.ir.push_json_str(mut out, r.frame.stable_prefix_hash())
+    out.push_str(",\"prefix_cache_preserved\":")
+    if r.prefix_cache_preserved { out.push_str("true") } else { out.push_str("false") }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn RouteDecision.to_json(d: RouteDecision) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"chosen_model\":")
+    zapd.ir.push_json_str(mut out, d.chosen_model)
+    out.push_str(",\"chosen_tier\":")
+    zapd.ir.push_json_str(mut out, d.chosen_tier.as_str())
+    out.push_str(",\"reason\":")
+    zapd.ir.push_json_str(mut out, d.reason)
+    out.push_str(",\"escalated\":")
+    if d.escalated { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(",\"deescalated\":")
+    if d.deescalated { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(",\"kept_warm_cache\":")
+    if d.kept_warm_cache { out.push_str("true") } else { out.push_str("false") }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+/// Fork a parent ContextFrame into a lean sub-agent frame that inherits the parent's
+/// shared KV-cache prefix (`PinnedPrefix + ToolSet + MemorySlice`) verbatim.
+pub fn slice_for_subagent(parent: zapd.ir.ContextFrame, policy: SlicePolicy) -> SliceReport {
+    let parent_chain = parent.prefix_chain()
+    let parent_tokens: u64 = if parent_chain.is_empty() { 0 } else { parent_chain[parent_chain.len() - 1].cumulative_tokens }
+    let max_rank = policy.inherit_through.rank()
+
+    let ordered = parent.ordered_blocks()
+    let inherited: Vec<zapd.ir.ContextBlock> = []
+    let parent_turns: Vec<zapd.ir.ContextBlock> = []
+    let ephemerals: Vec<zapd.ir.ContextBlock> = []
+
+    for i in 0..ordered.len() {
+        let b = ordered[i]
+        if b.stratum == .Turn {
+            parent_turns.push(b.clone())
+        } else if b.stratum == .Ephemeral {
+            if policy.preserve_ephemeral {
+                ephemerals.push(b.clone())
+            }
+        } else if b.stratum.rank() <= max_rank {
+            inherited.push(b.clone())
+        }
+    }
+
+    let kept_turns: Vec<zapd.ir.ContextBlock> = []
+    if policy.recent_turns > 0 && !parent_turns.is_empty() {
+        let start = if parent_turns.len() > policy.recent_turns {
+            parent_turns.len() - policy.recent_turns
+        } else {
+            0
+        }
+        for i in start..parent_turns.len() {
+            kept_turns.push(parent_turns[i].clone())
+        }
+    }
+
+    if policy.task_prompt is .Some(tp) {
+        if (try zapd.ir.ContextBlock.turn(policy.task_block_id, .User, tp, .None, .None)).ok() is .Some(tb) {
+            kept_turns.push(move tb)
+        }
+    }
+
+    let combined: Vec<zapd.ir.ContextBlock> = []
+    for i in 0..inherited.len() { combined.push(inherited[i].clone()) }
+    for i in 0..kept_turns.len() { combined.push(kept_turns[i].clone()) }
+    for i in 0..ephemerals.len() { combined.push(ephemerals[i].clone()) }
+
+    let sub_frame = rebuild_frame(combined, parent.memory_ordering)
+    if policy.max_tokens is .Some(lim) {
+        let comp = compact_frame(
+            sub_frame,
+            BudgetPolicy { max_tokens: .Some(lim), max_cost_micro_usd: .None, min_recent_turns: 1, protect_pinned_prefix: true },
+            .DropOldestTurns { keep_recent: 1 },
+        )
+        sub_frame = comp.frame
+    }
+
+    let sub_chain = sub_frame.prefix_chain()
+    let slice_tokens: u64 = if sub_chain.is_empty() { 0 } else { sub_chain[sub_chain.len() - 1].cumulative_tokens }
+    let cmp = zapd.ir.compare_prefix_chains(parent_chain, sub_chain)
+    let saved = if parent_tokens > slice_tokens { parent_tokens - slice_tokens } else { 0 }
+
+    SliceReport {
+        frame: sub_frame
+        parent_tokens
+        slice_tokens
+        tokens_saved: saved
+        shared_prefix_blocks: cmp.matched_blocks
+        shared_prefix_tokens: cmp.matched_tokens
+        prefix_cache_preserved: cmp.matched_blocks >= inherited.len()
+    }
+}
+
+// ============================================================================
+// Adaptive EscalationRouter Fused with ZapD's EscalationHint
+// ============================================================================
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ModelTier {
+    Fast
+    Balanced
+    Frontier
+}
+
+pub fn ModelTier.as_str(t: ModelTier) -> str {
+    match t {
+        .Fast => "fast"
+        .Balanced => "balanced"
+        .Frontier => "frontier"
+    }
+}
+
+pub fn ModelTier.escalate(t: ModelTier) -> ModelTier {
+    match t {
+        .Fast => .Balanced
+        .Balanced => .Frontier
+        .Frontier => .Frontier
+    }
+}
+
+pub fn ModelTier.deescalate(t: ModelTier) -> ModelTier {
+    match t {
+        .Frontier => .Balanced
+        .Balanced => .Fast
+        .Fast => .Fast
+    }
+}
+
+@derive(Eq, Show)
+pub struct ModelCandidate {
+    pub name: str
+    pub tier: ModelTier
+    pub pricing: PricingMicroUsd
+    pub max_context_tokens: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct EscalationPolicy {
+    /// Minimum prefix cache hit ratio (milli, 750 = 75%) where warm-cache hysteresis holds on ContractBlock.
+    pub warm_cache_stickiness_milli: u64 = 750
+    /// Cumulative run cost ceiling in micro-USD (default 500_000 = $0.50).
+    pub max_run_cost_micro_usd: u64 = 500_000
+    /// Consecutive `StayFast` steps before de-escalating back down to save cost.
+    pub deescalate_after_good_steps: u64 = 4
+}
+
+@derive(Eq, Show)
+pub struct RouteDecision {
+    pub chosen_model: str
+    pub chosen_tier: ModelTier
+    pub reason: str
+    pub escalated: bool
+    pub deescalated: bool
+    pub kept_warm_cache: bool
+}
+
+pub struct EscalationRouter {
+    pub candidates: Vec<ModelCandidate>
+    pub policy: EscalationPolicy
+    pub current_tier: ModelTier
+    pub good_step_streak: u64
+    pub spent_micro_usd: u64
+    pub total_escalations: u64
+    pub total_deescalations: u64
+}
+
+pub fn EscalationRouter.new(move candidates: Vec<ModelCandidate>, policy: EscalationPolicy) -> EscalationRouter {
+    EscalationRouter {
+        candidates
+        policy
+        current_tier: .Fast
+        good_step_streak: 0
+        spent_micro_usd: 0
+        total_escalations: 0
+        total_deescalations: 0
+    }
+}
+
+priv fn pick_candidate_for_tier(cands: [ModelCandidate], tier: ModelTier, needed_tokens: u64) -> Option<ModelCandidate> {
+    // Prefer exact tier match that fits context length; otherwise fall back to nearest fitting tier
+    for i in 0..cands.len() {
+        if cands[i].tier == tier && cands[i].max_context_tokens >= needed_tokens {
+            return .Some(cands[i].clone())
+        }
+    }
+    for i in 0..cands.len() {
+        if cands[i].max_context_tokens >= needed_tokens {
+            return .Some(cands[i].clone())
+        }
+    }
+    if !cands.is_empty() { .Some(cands[0].clone()) } else { .None }
+}
+
+/// Close the loop between ZapD's live decode `EscalationHint` (`StayFast`/`ContractBlock`/`EscalateModel`),
+/// `ctxir`'s warm KV-cache prefix hit ratio, and exact USD run budgets!
+pub fn EscalationRouter.route_step(
+    mut r: EscalationRouter,
+    hint: zapd.controller.EscalationHint,
+    frame_tokens: u64,
+    prefix_hit_milli: u64,
+) -> RouteDecision {
+    let prev_tier = r.current_tier
+    let next_tier = prev_tier
+    let reason = "steady_state"
+    let kept_warm = false
+
+    let budget_remaining = if r.policy.max_run_cost_micro_usd > r.spent_micro_usd {
+        r.policy.max_run_cost_micro_usd - r.spent_micro_usd
+    } else {
+        0
+    }
+
+    match hint {
+        .EscalateModel => {
+            r.good_step_streak = 0
+            let target_tier = prev_tier.escalate()
+            if target_tier != prev_tier {
+                // Check if escalating fits remaining USD budget
+                if pick_candidate_for_tier(r.candidates, target_tier, frame_tokens) is .Some(up) {
+                    let est = up.pricing.cost_micro_usd(0, frame_tokens)
+                    if est <= budget_remaining {
+                        next_tier = target_tier
+                        r.total_escalations += 1
+                        reason = "zapd_escalate_model_hint"
+                    } else {
+                        reason = "escalation_blocked_by_cost_budget"
+                    }
+                }
+            } else {
+                reason = "already_at_frontier_tier"
+            }
+        }
+        .ContractBlock => {
+            r.good_step_streak = 0
+            if prefix_hit_milli >= r.policy.warm_cache_stickiness_milli {
+                kept_warm = true
+                reason = "warm_cache_hysteresis_hold"
+            } else {
+                reason = "contract_block_hold_tier"
+            }
+        }
+        .StayFast => {
+            r.good_step_streak += 1
+            if prev_tier != .Fast && r.good_step_streak >= r.policy.deescalate_after_good_steps {
+                next_tier = prev_tier.deescalate()
+                r.good_step_streak = 0
+                r.total_deescalations += 1
+                reason = "sustained_high_acceptance_deescalate"
+            } else if prefix_hit_milli >= r.policy.warm_cache_stickiness_milli {
+                kept_warm = true
+                reason = "warm_cache_fast_path"
+            }
+        }
+    }
+
+    r.current_tier = next_tier
+    let chosen_name: str = match pick_candidate_for_tier(r.candidates, next_tier, frame_tokens) {
+        .Some(c) => {
+            let cached = (frame_tokens * prefix_hit_milli) / 1000
+            let uncached = if frame_tokens > cached { frame_tokens - cached } else { 0 }
+            r.spent_micro_usd += c.pricing.cost_micro_usd(cached, uncached)
+            c.name
+        }
+        .None => "default"
+    }
+
+    RouteDecision {
+        chosen_model: chosen_name
+        chosen_tier: next_tier
+        reason
+        escalated: next_tier != prev_tier && next_tier == prev_tier.escalate()
+        deescalated: next_tier != prev_tier && next_tier == prev_tier.deescalate()
+        kept_warm_cache: kept_warm
+    }
+}
