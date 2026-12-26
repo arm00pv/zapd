@@ -2,6 +2,15 @@
 
 All notable changes to **ZapD** are documented here.
 
+## [v1.3.0] — 2026-12-26
+- **Persistent BLAKE3-Verified Warm-SAM Binary Snapshots (`src/snapshot.blood`, `*.zsam`):**
+  - Save and reload workspace Warm Session SAM + Online Transition Graph + Mode 2 Micro-Head across restarts so Turn 1 immediately drafts learned repo patterns.
+  - Binary format (`ZSAM v1`) authenticated with a trailing 32-byte BLAKE3-256 digest — formally verified across **100 randomized `pkg/verify` trials** for 100% lossless round-trip AND single-bit tamper rejection (`SnapshotError.ChecksumMismatch`).
+  - Exposed via `POST /zap/save`, `POST /zap/load`, `zapd stdio` (`"save"`, `"load"`), and `--snapshot <file>` auto-load on `zapd serve` & `zapd proxy`.
+- **Installable Python SDK (`pyproject.toml` + `python/__init__.py`):**
+  - `pip install -e .` (or `pip install git+https://github.com/arm00pv/zapd.git`) exposes `from zapd import ZapDNative, ZapDSpecProposer, ZapDStdioClient, generate_lossless_hf` directly.
+- **Verification:** **33/33 native Blood tests** (`1,820` `pkg/verify` trials), **`ok: 0 lint findings`**, C11 + C++17 (`6.83x`) + Python SDK import + multi-replica HRW failover E2E passing.
+
 ## [v1.2.0] — 2026-12-26
 - **Automatic MCP `tools` Array Sorting & Schema Key Canonicalization in `zapd proxy` (`src/compile.blood`):**
   - `heal_openai_chat_request` now automatically sorts incoming OpenAI/MCP `tools` definitions by function name and recursively sorts all nested JSON schema keys so shuffled MCP tool registrations emit byte-identical wire payloads and never bust KV caches.

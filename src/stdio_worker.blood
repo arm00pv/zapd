@@ -52,8 +52,28 @@ pub fn dispatch_ndjson_line(mut eng: zapd.engine.ZapEngine, line: str) -> (bool,
     (true, resp.body)
 }
 
+priv fn dispatch_ndjson_with_fs(mut eng: zapd.engine.ZapEngine, line: str) -> (bool, str) needs { std.sys.Fs } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return (true, "")
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let op = (try cur.str_or("op", "")).ok() ?? ""
+    if op == "save" {
+        if zapd.server.handle_snapshot_request(mut eng, "POST", "/zap/save", trimmed) is .Some(r) {
+            return (true, r.body)
+        }
+    }
+    if op == "load" {
+        if zapd.server.handle_snapshot_request(mut eng, "POST", "/zap/load", trimmed) is .Some(r) {
+            return (true, r.body)
+        }
+    }
+    dispatch_ndjson_line(mut eng, trimmed)
+}
+
 /// Blocking persistent NDJSON worker loop reading from stdin and flushing responses to stdout.
-pub fn run_stdio_worker(batch_size: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+pub fn run_stdio_worker(batch_size: u64) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let cfg = zapd.controller.ZapConfig { min_block_len: 2, max_block_len: 32, batch_size }
     let eng = zapd.engine.ZapEngine.new(cfg)
 
@@ -68,7 +88,7 @@ pub fn run_stdio_worker(batch_size: u64) needs { std.sys.Stdio } fails { std.sys
             // Process any trailing line without newline before exiting on EOF
             if !pending.is_empty() {
                 let tail = pending.to_str() ?? ""
-                let (_, out_line) = dispatch_ndjson_line(mut eng, tail)
+                let (_, out_line) = dispatch_ndjson_with_fs(mut eng, tail)
                 if !out_line.is_empty() {
                     std.sys.Stdio.write_out("${out_line}\n")?
                 }
@@ -105,7 +125,7 @@ pub fn run_stdio_worker(batch_size: u64) needs { std.sys.Stdio } fails { std.sys
                     "{\"op\":\"_invalid_utf8\"}"
                 }
             }
-            let (keep_going, reply) = dispatch_ndjson_line(mut eng, line_str)
+            let (keep_going, reply) = dispatch_ndjson_with_fs(mut eng, line_str)
             if !reply.is_empty() {
                 std.sys.Stdio.write_out("${reply}\n")?
             }

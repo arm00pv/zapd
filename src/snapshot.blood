@@ -1,0 +1,178 @@
+namespace zapd.snapshot
+
+// Persistent BLAKE3-Verified Binary Warm-SAM Snapshot Format (`*.zsam`).
+// Lets developers persist their workspace's Warm Session SAM, Online Transition Graph,
+// and Mode 2 Micro-Head across restarts so Turn 1 immediately gets high-acceptance drafting!
+//
+// Binary layout (little-endian):
+//   [0..4)     Magic: "ZSAM"
+//   [4..8)     Version: 1u32 (LE)
+//   [8..16)    Token count N: u64 (LE)
+//   [16..16+4N) Token IDs: N * u32 (LE)
+//   [16+4N..16+5N) ctxir stratum ranks: N * u8
+//   [16+5N..48+5N) BLAKE3-256 checksum over [0..16+5N)
+
+@derive(Copy, Eq, Show)
+pub enum SnapshotError {
+    TooShort
+    BadMagic
+    UnsupportedVersion { version: u32 }
+    TruncatedPayload
+    ChecksumMismatch
+}
+
+@derive(Eq, Show)
+pub struct SnapshotData {
+    pub tokens: Vec<u32>
+    pub strata: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct SnapshotMeta {
+    pub token_count: u64
+    pub byte_size: u64
+    pub checksum_hex: str
+}
+
+pub fn SnapshotMeta.to_json(m: SnapshotMeta) -> str {
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_str("{\"token_count\":")
+    out.push_u64(m.token_count)
+    out.push_str(",\"byte_size\":")
+    out.push_u64(m.byte_size)
+    out.push_str(",\"checksum\":")
+    zapd.ir.push_json_str(mut out, m.checksum_hex)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    let b0 = b[off].to_u32()
+    let b1 = b[off + 1].to_u32() << 8
+    let b2 = b[off + 2].to_u32() << 16
+    let b3 = b[off + 3].to_u32() << 24
+    b0 | b1 | b2 | b3
+}
+
+priv fn read_u64_le(b: [u8], off: u64) -> u64 {
+    let lo = read_u32_le(b, off).to_u64()
+    let hi = read_u32_le(b, off + 4).to_u64()
+    lo | (hi << 32)
+}
+
+/// Serialize a token + stratum sequence into the BLAKE3-authenticated ZSAM v1 binary format.
+pub fn serialize_snapshot(tokens: [u32], strata: [u8]) -> std.bytes.Bytes {
+    let n = tokens.len()
+    let out = std.bytes.Bytes.with_capacity(48 + n * 5)
+    out.push_str("ZSAM")
+    out.push_u32_le(1)
+    out.push_u64_le(n)
+    for i in 0..n {
+        out.push_u32_le(tokens[i])
+    }
+    for i in 0..n {
+        let s: u8 = if i < strata.len() { strata[i] } else { 3 }
+        out.push_byte(s)
+    }
+    let digest: [u8; 32] = std.hash.blake3(out.view_of())
+    for i in 0..32 {
+        out.push_byte(digest[i])
+    }
+    out
+}
+
+/// Parse and cryptographically verify a ZSAM v1 binary snapshot via its trailing BLAKE3 digest.
+pub fn deserialize_snapshot(raw: [u8]) -> SnapshotData fails { SnapshotError } {
+    if raw.len() < 48 {
+        fail .TooShort
+    }
+    if raw[0] != 'Z' || raw[1] != 'S' || raw[2] != 'A' || raw[3] != 'M' {
+        fail .BadMagic
+    }
+    let ver = read_u32_le(raw, 4)
+    if ver != 1 {
+        fail .UnsupportedVersion { version: ver }
+    }
+    let n = read_u64_le(raw, 8)
+    // Guard against huge crafted counts overflowing 64-bit arithmetic
+    if n > 50_000_000 {
+        fail .TruncatedPayload
+    }
+    let payload_end = 16 + n * 5
+    let expected_total = payload_end + 32
+    if raw.len() != expected_total {
+        fail .TruncatedPayload
+    }
+
+    let computed: [u8; 32] = std.hash.blake3(raw[0..payload_end])
+    for i in 0..32 {
+        if raw[payload_end + i] != computed[i] {
+            fail .ChecksumMismatch
+        }
+    }
+
+    let tokens: Vec<u32> = Vec.with_capacity(n)
+    let strata: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        tokens.push(read_u32_le(raw, 16 + i * 4))
+    }
+    let strata_base = 16 + n * 4
+    for i in 0..n {
+        strata.push(raw[strata_base + i])
+    }
+
+    SnapshotData { tokens, strata }
+}
+
+/// Save `eng.warm_sam` to `path` as a BLAKE3-verified `.zsam` binary snapshot.
+pub fn save_warm_snapshot(
+    eng: zapd.engine.ZapEngine,
+    path: str,
+) -> SnapshotMeta needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf = serialize_snapshot(eng.warm_sam.tokens, eng.warm_sam.token_strata)
+    let v = buf.view_of()
+    let vec_bytes: Vec<u8> = Vec.with_capacity(v.len())
+    for i in 0..v.len() {
+        vec_bytes.push(v[i])
+    }
+    let byte_size = v.len()
+    let checksum_hex = if byte_size >= 32 {
+        let payload_len = byte_size - 32
+        zapd.ir.blake3_hex(v[0..payload_len])
+    } else {
+        ""
+    }
+    std.sys.Fs.write(path, vec_bytes)?
+    SnapshotMeta {
+        token_count: eng.warm_sam.tokens.len()
+        byte_size
+        checksum_hex
+    }
+}
+
+/// Load a BLAKE3-verified `.zsam` snapshot from `path` into `eng.warm_sam`, `eng.transitions`,
+/// and `eng.micro_head` so Turn 1 immediately drafts from prior workspace memory!
+pub fn load_warm_snapshot(
+    mut eng: zapd.engine.ZapEngine,
+    path: str,
+) -> SnapshotMeta needs { std.sys.Fs } fails { std.sys.IoError, SnapshotError } {
+    let raw = std.bytes.Bytes.with_capacity(4096)
+    std.sys.Fs.read_into(path, mut raw)?
+    let v = raw.view_of()
+    let data = deserialize_snapshot(v)?
+    let n = data.tokens.len()
+
+    for i in 0..n {
+        eng.warm_sam.extend(data.tokens[i], data.strata[i])
+    }
+    eng.transitions.observe_sequence(data.tokens)
+    eng.micro_head.distill_sequence(data.tokens)
+
+    let byte_size = v.len()
+    let checksum_hex = zapd.ir.blake3_hex(v[0..(byte_size - 32)])
+    SnapshotMeta {
+        token_count: n
+        byte_size
+        checksum_hex
+    }
+}

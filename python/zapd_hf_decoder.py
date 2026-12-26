@@ -25,8 +25,12 @@ from typing import Any, List, Optional, Sequence
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-from zapd_bridge import ZapDNative  # noqa: E402
-from zapd_engine_adapter import ProposerMetrics, ZapDSpecProposer  # noqa: E402
+try:
+    from .zapd_bridge import ZapDNative  # noqa: E402
+    from .zapd_engine_adapter import ProposerMetrics, ZapDSpecProposer  # noqa: E402
+except ImportError:
+    from zapd_bridge import ZapDNative  # noqa: E402
+    from zapd_engine_adapter import ProposerMetrics, ZapDSpecProposer  # noqa: E402
 
 
 @dataclass

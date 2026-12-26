@@ -10,3 +10,6 @@ __pycache__/
 *.exp
 *.so
 *.dylib
+*.egg-info/
+*.zsam
+build/

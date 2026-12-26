@@ -387,7 +387,7 @@ test "verify: property proof of Mode 2 MicroHead bounded weights and exact singl
 test "stdio: persistent NDJSON worker dispatches ingest, propose, commit, metrics, and quit" {
     let eng = zapd.engine.ZapEngine.new(zapd.controller.ZapConfig {})
     let (ok1, r1) = zapd.stdio_worker.dispatch_ndjson_line(mut eng, "{\"op\":\"health\"}")
-    assert ok1 && r1.contains("1.2.0")
+    assert ok1 && r1.contains("1.3.0")
 
     let (ok2, r2) = zapd.stdio_worker.dispatch_ndjson_line(
         mut eng,
@@ -754,4 +754,71 @@ test "compile: heal_openai_chat_request canonicalizes shuffled MCP tools and /ct
     assert sim_resp.contains("\"raw_prefix_hits\":0")
     assert sim_resp.contains("\"healed_prefix_hits\":1")
     assert sim_resp.contains("\"lint_findings_count\":")
+}
+
+test "snapshot: binary ZSAM round-trip, BLAKE3 tamper rejection, and warm session disk restore" {
+    let toks: Vec<u32> = [10, 20, 30, 40, 50, 60, 70]
+    let strata: Vec<u8> = [0, 1, 2, 2, 3, 3, 4]
+    let raw = zapd.snapshot.serialize_snapshot(toks, strata)
+    let dec = zapd.snapshot.deserialize_snapshot(raw.view_of())?
+    assert dec.tokens == toks && dec.strata == strata
+
+    // Flip 1 single bit in payload -> MUST fail BLAKE3 ChecksumMismatch!
+    let tampered = raw.clone()
+    let tv = tampered.view_of()
+    let bad = std.bytes.Bytes.with_capacity(tv.len())
+    for i in 0..tv.len() {
+        if i == 20 { bad.push_byte(tv[i] ^ 1) } else { bad.push_byte(tv[i]) }
+    }
+    let err_res = try zapd.snapshot.deserialize_snapshot(bad.view_of())
+    assert err_res is .Err(zapd.snapshot.SnapshotError.ChecksumMismatch)
+
+    // Disk persistence round-trip using std.test.TempDir
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("zapd-snap")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let snap_path = std.path.join(tmp.path(), "warm.zsam")
+
+        let eng1 = zapd.engine.ZapEngine.new(zapd.controller.ZapConfig {})
+        for i in 0..toks.len() {
+            eng1.warm_sam.extend(toks[i], strata[i])
+        }
+        let saved = zapd.snapshot.save_warm_snapshot(eng1, snap_path)?
+        assert saved.token_count == 7
+
+        // Fresh engine starts cold, loads .zsam from disk -> IMMEDIATELY drafts [40, 50, 60, 70] on Turn 1!
+        let eng2 = zapd.engine.ZapEngine.new(zapd.controller.ZapConfig {})
+        let loaded = zapd.snapshot.load_warm_snapshot(mut eng2, snap_path)?
+        assert loaded.token_count == 7 && loaded.checksum_hex == saved.checksum_hex
+        let picked = eng2.propose([10, 20, 30])
+        assert picked is .Some(sel) && sel.tokens.len() >= 4 && sel.tokens[0] == 40 && sel.tokens[3] == 70
+    }
+}
+
+test "verify: property proof of ZSAM snapshot round-trip and single-bit BLAKE3 tamper detection" {
+    verify.property(seed: 2060, trials: 100) { mut t =>
+        let n = t.uint_span(1, 32)
+        let toks: Vec<u32> = Vec.with_capacity(n)
+        let strata: Vec<u8> = Vec.with_capacity(n)
+        for _i in 0..n {
+            toks.push(t.uint_span(1, 50_000).to_u32())
+            strata.push(t.uint_span(0, 4).to_u8())
+        }
+        let raw = zapd.snapshot.serialize_snapshot(toks, strata)
+        let v = raw.view_of()
+        let ok_res = try zapd.snapshot.deserialize_snapshot(v)
+        let roundtrip_ok = match ok_res {
+            .Ok(d) => d.tokens == toks && d.strata == strata
+            .Err(_) => false
+        }
+        if !roundtrip_ok { return false }
+
+        let flip_idx = t.uint_span(16, v.len() - 1)
+        let bad = std.bytes.Bytes.with_capacity(v.len())
+        for i in 0..v.len() {
+            if i == flip_idx { bad.push_byte(v[i] ^ 0x40) } else { bad.push_byte(v[i]) }
+        }
+        let bad_res = try zapd.snapshot.deserialize_snapshot(bad.view_of())
+        bad_res is .Err(zapd.snapshot.SnapshotError.ChecksumMismatch)
+    }
 }

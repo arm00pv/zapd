@@ -47,7 +47,7 @@ priv fn read_text_file(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fai
 
 priv fn run_bench(as_json: bool) needs { std.sys.Stdio } fails { std.sys.IoError, zapd.ir.IrError } {
     if !as_json {
-        print_line("ZapD v1.2.0 (Blood Native) -- Universal Block-Parallel Decoder + ctxir 5-Strata IR")?
+        print_line("ZapD v1.3.0 (Blood Native) -- Universal Block-Parallel Decoder + ctxir 5-Strata IR")?
         print_line("==================================================================================")?
     }
 
@@ -121,7 +121,7 @@ priv fn run_bench(as_json: bool) needs { std.sys.Stdio } fails { std.sys.IoError
 
     if as_json {
         let out = std.bytes.Bytes.with_capacity(512)
-        out.push_str("{\"version\":\"1.2.0\",\"stable_prefix_hash\":")
+        out.push_str("{\"version\":\"1.3.0\",\"stable_prefix_hash\":")
         zapd.ir.push_json_str(mut out, h1)
         out.push_str(",\"prefix_reuse_pct\":")
         out.push_u64(hit_pct)
@@ -170,14 +170,14 @@ pub fn main() -> u8 {
         let as_json = has_flag(args, "--json")
         let res = try {
             if cmd == "help" || cmd == "--help" || cmd == "-h" {
-                print_line("ZapD v1.2.0 — Universal Block-Parallel Speculative Decoder + ctxir Context IR (Native Blood)")?
+                print_line("ZapD v1.3.0 — Universal Block-Parallel Speculative Decoder + ctxir Context IR (Native Blood)")?
                 print_line("")?
                 print_line("Usage: zapd <command> [options]")?
                 print_line("")?
                 print_line("Commands:")?
                 print_line("  bench   [--json]                                       Run offline lossless ctxir + ZapD benchmark")?
-                print_line("  proxy   [--port 8791] [--upstream URL]...              Start auto-healing OpenAI/Ollama reverse proxy + /ui")?
-                print_line("  serve   [--port 8790] [--batch-size 1]                 Start HTTP/1.1 Keep-Alive ZapD sidecar + /ui")?
+                print_line("  proxy   [--port 8791] [--upstream URL]... [--snapshot] Start auto-healing OpenAI/Ollama reverse proxy + /ui")?
+                print_line("  serve   [--port 8790] [--batch-size 1] [--snapshot F]  Start HTTP/1.1 Keep-Alive ZapD sidecar + /ui")?
                 print_line("  stdio   [--batch-size 1]                               Start zero-TCP persistent NDJSON worker")?
                 print_line("  inspect <model.gguf> [--batch-size 1] [--json]         Inspect GGUF v2/v3 header & calibrate roofline")?
                 print_line("  lint    <file | --text TEXT> [--strict] [--json]       Lint prompt for KV-cache-busting patterns")?
@@ -186,11 +186,12 @@ pub fn main() -> u8 {
                 print_line("  hash    [text]                                         Compute ctxir:prefix:v1 BLAKE3 prefix hash")?
                 print_line("  version                                                Print version info")?
             } else if cmd == "version" || cmd == "--version" {
-                print_line("zapd 1.2.0 (Blood native universal block-parallel speculative decoder + ctxir IR + auto-healing proxy)")?
+                print_line("zapd 1.3.0 (Blood native universal block-parallel speculative decoder + ctxir IR + auto-healing proxy)")?
             } else if cmd == "proxy" {
                 let port: u16 = 8791
                 let batch_size: u64 = 1
                 let upstreams: Vec<str> = []
+                let snapshot_path: Option<str> = .None
                 let i: u64 = 1
                 while i < args.len() {
                     if args[i] == "--port" && i + 1 < args.len() {
@@ -202,6 +203,9 @@ pub fn main() -> u8 {
                     } else if args[i] == "--batch-size" && i + 1 < args.len() {
                         batch_size = std.num.parse_u64(args[i + 1]) ?? 1
                         i += 2
+                    } else if args[i] == "--snapshot" && i + 1 < args.len() {
+                        snapshot_path = .Some(args[i + 1].clone())
+                        i += 2
                     } else {
                         i += 1
                     }
@@ -209,7 +213,7 @@ pub fn main() -> u8 {
                 if upstreams.is_empty() {
                     upstreams.push("http://127.0.0.1:11434")
                 }
-                zapd.proxy.serve_proxy(port, upstreams, batch_size)?
+                zapd.proxy.serve_proxy(port, upstreams, batch_size, snapshot_path)?
             } else if cmd == "compile" {
                 let provider_str = if args.len() > 1 { args[1].clone() } else { "openai" }
                 let model = "gpt-5"
@@ -350,6 +354,7 @@ pub fn main() -> u8 {
             } else if cmd == "serve" {
                 let port: u16 = 8790
                 let batch_size: u64 = 1
+                let snapshot_path: Option<str> = .None
                 let i: u64 = 1
                 while i < args.len() {
                     if args[i] == "--port" && i + 1 < args.len() {
@@ -358,11 +363,14 @@ pub fn main() -> u8 {
                     } else if args[i] == "--batch-size" && i + 1 < args.len() {
                         batch_size = std.num.parse_u64(args[i + 1]) ?? 1
                         i += 2
+                    } else if args[i] == "--snapshot" && i + 1 < args.len() {
+                        snapshot_path = .Some(args[i + 1].clone())
+                        i += 2
                     } else {
                         i += 1
                     }
                 }
-                zapd.server.serve_http(port, batch_size)?
+                zapd.server.serve_http(port, batch_size, snapshot_path)?
             } else if cmd == "hash" {
                 let txt = if args.len() > 1 { args[1] } else { "You are a systems architect." }
                 let f = zapd.ir.ContextFrame.new()

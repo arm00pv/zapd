@@ -15,7 +15,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import List, Optional, Sequence, Tuple
 
-from zapd_bridge import ControllerState, VerifyResult, ZapDNative
+try:
+    from .zapd_bridge import ControllerState, VerifyResult, ZapDNative
+except ImportError:
+    from zapd_bridge import ControllerState, VerifyResult, ZapDNative
 
 
 @dataclass

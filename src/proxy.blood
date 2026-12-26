@@ -231,7 +231,8 @@ pub fn serve_proxy(
     port: u16,
     upstream_urls: [str],
     batch_size: u64,
-) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    snapshot_path: Option<str>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let endpoints: Vec<UpstreamEndpoint> = []
     let url_list: Vec<str> = []
     for i in 0..upstream_urls.len() {
@@ -255,7 +256,15 @@ pub fn serve_proxy(
     let eng = zapd.engine.ZapEngine.new(cfg)
     let stats = ProxyStats.new()
 
-    std.sys.Stdio.write_out("ZapD v1.2.0 Auto-Healing Reverse Proxy + Sidecar (Blood Native)\n")?
+    if snapshot_path is .Some(sp) {
+        if (try std.sys.Fs.exists(sp)).ok() == .Some(true) {
+            if (try zapd.snapshot.load_warm_snapshot(mut eng, sp)).ok() is .Some(meta) {
+                std.sys.Stdio.write_out("  Warm SAM  : loaded ${meta.token_count} tokens from ${sp}\n")?
+            }
+        }
+    }
+
+    std.sys.Stdio.write_out("ZapD v1.3.0 Auto-Healing Reverse Proxy + Sidecar (Blood Native)\n")?
     std.sys.Stdio.write_out("  Listen    : http://127.0.0.1:${port}\n")?
     for i in 0..endpoints.len() {
         std.sys.Stdio.write_out("  Upstream ${i} : ${endpoints[i].raw_url}\n")?
@@ -349,7 +358,10 @@ pub fn serve_proxy(
                             let _ = zapd.server.write_http_response_pub(conn, err, false)
                         }
                     } else {
-                        let resp = zapd.server.handle_request(mut eng, method, path, body)
+                        let resp = match zapd.server.handle_snapshot_request(mut eng, method, path, body) {
+                            .Some(sr) => sr
+                            .None => zapd.server.handle_request(mut eng, method, path, body)
+                        }
                         let _ = zapd.server.write_http_response_pub(conn, resp, false)
                     }
                 }
