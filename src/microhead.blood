@@ -1,0 +1,267 @@
+namespace zapd.microhead
+
+// Mode 2: Zero-Pretraining Online Self-Distilling Multi-Horizon Micro-Head.
+//
+// Bridges the gap where exact contiguous Suffix Automata stall (paraphrased idioms,
+// variable/identifier substitutions, JSON field templates):
+//   1. Predicts up to H=8 future token horizons in ONE block-parallel pass using
+//      multi-scale hashed context features (anchor bigram, skip-1, skip-2, unigram).
+//   2. Distills online directly from the target LLM's verified tokens AND applies
+//      error-driven margin penalties when a drafted token is rejected (online perceptron
+//      self-distillation — zero offline dataset, zero GPU training, 100% tokenizer-agnostic).
+
+@derive(Copy, Eq, Show)
+pub struct WeightSlot {
+    pub tok: u32
+    /// Positive online preference weight (clamped to 0..10_000).
+    pub weight: u32
+}
+
+pub struct OnlineMicroHead {
+    /// Sparse feature-key -> top-K weighted candidate tokens.
+    /// Feature key encodes `(feature_kind, horizon_k, hash(context_tokens))`.
+    pub weights: Map<u64, Vec<WeightSlot>>
+    pub updates: u64
+    pub rejection_penalties: u64
+    pub max_keys: u64
+}
+
+pub fn OnlineMicroHead.new() -> OnlineMicroHead {
+    OnlineMicroHead {
+        weights: Map.new()
+        updates: 0
+        rejection_penalties: 0
+        max_keys: 8192
+    }
+}
+
+/// Mix two u32 tokens + feature tag + horizon offset into a deterministic 64-bit feature key.
+priv fn feat_key(tag: u64, horizon: u64, a: u32, b: u32) -> u64 {
+    let raw: u64 = (tag << 56) | ((horizon & 0x0f) << 52) | (a.to_u64() << 24) ^ b.to_u64()
+    std.hash.mix64(raw ^ (b.to_u64() << 32) ^ (horizon * 0x9e37_79b9))
+}
+
+priv fn add_slot_weight(mut slots: Vec<WeightSlot>, tok: u32, delta: u32) {
+    for i in 0..slots.len() {
+        if slots[i].tok == tok {
+            let next_w = std.num.min(10000u64, slots[i].weight.to_u64() + delta.to_u64()).to_u32()
+            slots[i].weight = next_w
+            return
+        }
+    }
+    if slots.len() < 4 {
+        slots.push(WeightSlot { tok, weight: delta })
+    } else {
+        let min_i: u64 = 0
+        for i in 1..slots.len() {
+            if slots[i].weight < slots[min_i].weight {
+                min_i = i
+            }
+        }
+        if delta > slots[min_i].weight {
+            slots[min_i] = WeightSlot { tok, weight: delta }
+        }
+    }
+}
+
+priv fn penalize_slot_weight(mut slots: Vec<WeightSlot>, wrong_tok: u32, penalty: u32) {
+    for i in 0..slots.len() {
+        if slots[i].tok == wrong_tok {
+            if slots[i].weight > penalty {
+                slots[i].weight -= penalty
+            } else {
+                slots[i].weight = 0
+            }
+            return
+        }
+    }
+}
+
+priv fn reinforce_key(mut mh: OnlineMicroHead, key: u64, target_tok: u32, delta: u32) {
+    if !mh.weights.contains(key) && mh.weights.len() >= mh.max_keys {
+        return
+    }
+    let slots = mh.weights.lookup(key) ?? []
+    add_slot_weight(mut slots, target_tok, delta)
+    mh.weights.insert(key, move slots)
+}
+
+priv fn penalize_key(mut mh: OnlineMicroHead, key: u64, wrong_tok: u32, penalty: u32) {
+    if mh.weights.lookup(key) is .Some(slots) {
+        penalize_slot_weight(mut slots, wrong_tok, penalty)
+        mh.weights.insert(key, move slots)
+    }
+}
+
+/// Online self-distillation pass over a verified token sequence (prompt or live target stream).
+/// Trains all parallel horizons `k = 0..8` from multi-scale context features:
+///   - Tag 1: Anchor bigram `(c[-2], c[-1]) -> target[t + k]` (weight +6)
+///   - Tag 2: Skip-1 feature `(c[-3], c[-1]) -> target[t + k]` (bridges 1-token edits, weight +5)
+///   - Tag 3: Skip-2 feature `(c[-4], c[-1]) -> target[t + k]` (bridges 2-token edits, weight +4)
+///   - Tag 4: Anchor unigram `(c[-1], 0) -> target[t + k]` (structural jump prior, weight +2)
+pub fn OnlineMicroHead.distill_sequence(mut mh: OnlineMicroHead, toks: [u32]) {
+    let n = toks.len()
+    if n < 2 { return }
+    let start: u64 = if n > 512 { n - 512 } else { 0 }
+
+    for anchor in start..(n - 1) {
+        let c1 = toks[anchor]
+        let has_c2 = anchor >= 1
+        let has_c3 = anchor >= 2
+        let has_c4 = anchor >= 3
+        let c2: u32 = if has_c2 { toks[anchor - 1] } else { 0 }
+        let c3: u32 = if has_c3 { toks[anchor - 2] } else { 0 }
+        let c4: u32 = if has_c4 { toks[anchor - 3] } else { 0 }
+
+        let max_k = std.num.min(8u64, (n - 1) - anchor)
+        for k in 0..max_k {
+            let target = toks[anchor + 1 + k]
+            reinforce_key(mut mh, feat_key(4, k, c1, 0), target, 2)
+            if has_c2 {
+                reinforce_key(mut mh, feat_key(1, k, c2, c1), target, 6)
+            }
+            if has_c3 {
+                reinforce_key(mut mh, feat_key(2, k, c3, c1), target, 5)
+            }
+            if has_c4 {
+                reinforce_key(mut mh, feat_key(3, k, c4, c1), target, 4)
+            }
+            mh.updates += 1
+        }
+    }
+}
+
+/// Error-driven online perceptron update when a drafted token at `horizon` was rejected
+/// and the target model emitted `correction_tok` instead.
+pub fn OnlineMicroHead.distill_correction(
+    mut mh: OnlineMicroHead,
+    context: [u32],
+    horizon: u64,
+    wrong_tok: u32,
+    correction_tok: u32,
+) {
+    let n = context.len()
+    if n == 0 || horizon >= 8 || wrong_tok == correction_tok { return }
+    let c1 = context[n - 1]
+
+    let k_uni = feat_key(4, horizon, c1, 0)
+    penalize_key(mut mh, k_uni, wrong_tok, 2)
+    reinforce_key(mut mh, k_uni, correction_tok, 3)
+
+    if n >= 2 {
+        let k_bi = feat_key(1, horizon, context[n - 2], c1)
+        penalize_key(mut mh, k_bi, wrong_tok, 6)
+        reinforce_key(mut mh, k_bi, correction_tok, 8)
+    }
+    if n >= 3 {
+        let k_s1 = feat_key(2, horizon, context[n - 3], c1)
+        penalize_key(mut mh, k_s1, wrong_tok, 5)
+        reinforce_key(mut mh, k_s1, correction_tok, 7)
+    }
+    if n >= 4 {
+        let k_s2 = feat_key(3, horizon, context[n - 4], c1)
+        penalize_key(mut mh, k_s2, wrong_tok, 4)
+        reinforce_key(mut mh, k_s2, correction_tok, 6)
+    }
+    mh.rejection_penalties += 1
+}
+
+priv fn accumulate_votes(
+    mh: OnlineMicroHead,
+    key: u64,
+    scale: u64,
+    mut vote_toks: Vec<u32>,
+    mut vote_scores: Vec<u64>,
+) {
+    let Some(slots) = mh.weights.get_view(key) else { return }
+    for i in 0..slots.len() {
+        let w = slots[i].weight.to_u64()
+        if w == 0 { continue }
+        let tok = slots[i].tok
+        let add = w * scale
+        let found = for j in 0..vote_toks.len() {
+            if vote_toks[j] == tok {
+                vote_scores[j] += add
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            vote_toks.push(tok)
+            vote_scores.push(add)
+        }
+    }
+}
+
+/// Block-parallel multi-horizon proposal: predicts up to `min(max_len, 8)` tokens in ONE pass
+/// by combining multi-scale context feature votes (bigram + skip-1 + skip-2 + unigram).
+pub fn OnlineMicroHead.propose(
+    mh: OnlineMicroHead,
+    context: [u32],
+    max_len: u64,
+) -> Option<zapd.sam.CandidateSpan> {
+    let n = context.len()
+    if n == 0 || max_len == 0 || mh.updates == 0 {
+        return .None
+    }
+
+    let c1 = context[n - 1]
+    let has_c2 = n >= 2
+    let has_c3 = n >= 3
+    let has_c4 = n >= 4
+    let c2: u32 = if has_c2 { context[n - 2] } else { 0 }
+    let c3: u32 = if has_c3 { context[n - 3] } else { 0 }
+    let c4: u32 = if has_c4 { context[n - 4] } else { 0 }
+
+    let horizons = std.num.min(max_len, 8u64)
+    let out: Vec<u32> = Vec.with_capacity(horizons)
+    let conf_sum: u64 = 0
+
+    for k in 0..horizons {
+        let v_toks: Vec<u32> = []
+        let v_scores: Vec<u64> = []
+
+        accumulate_votes(mh, feat_key(4, k, c1, 0), 1, mut v_toks, mut v_scores)
+        if has_c2 {
+            accumulate_votes(mh, feat_key(1, k, c2, c1), 4, mut v_toks, mut v_scores)
+        }
+        if has_c3 {
+            accumulate_votes(mh, feat_key(2, k, c3, c1), 3, mut v_toks, mut v_scores)
+        }
+        if has_c4 {
+            accumulate_votes(mh, feat_key(3, k, c4, c1), 2, mut v_toks, mut v_scores)
+        }
+
+        if v_toks.is_empty() {
+            break
+        }
+        let total: u64 = 0
+        let best_i: u64 = 0
+        for j in 0..v_scores.len() {
+            total += v_scores[j]
+            if v_scores[j] > v_scores[best_i] {
+                best_i = j
+            }
+        }
+        if total == 0 { break }
+        let margin_milli: u64 = (v_scores[best_i] * 1000) / total
+        // Stop horizon rollout once signal drops below 52% margin or minimum support.
+        if v_scores[best_i] < 12 || margin_milli < 520 {
+            break
+        }
+        out.push(v_toks[best_i])
+        conf_sum += std.num.min(900u64, margin_milli)
+    }
+
+    if out.is_empty() {
+        return .None
+    }
+    let avg_conf = (conf_sum / out.len()).to_u32()
+    .Some(zapd.sam.CandidateSpan {
+        tokens: out
+        confidence_milli: avg_conf
+        match_len: 2
+        source: .MicroHead
+    })
+}

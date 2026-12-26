@@ -83,6 +83,7 @@ priv fn source_name(s: zapd.sam.DraftSource) -> str {
         .WarmSam => "warm_sam"
         .StructuralZap => "structural_zap"
         .OnlineTransition => "online_transition"
+        .MicroHead => "micro_head"
     }
 }
 
@@ -123,6 +124,10 @@ priv fn metrics_json(eng: zapd.engine.ZapEngine) -> str {
     out.push_u64(m.structural_wins)
     out.push_str(",\"transition_wins\":")
     out.push_u64(m.transition_wins)
+    out.push_str(",\"microhead_wins\":")
+    out.push_u64(m.microhead_wins)
+    out.push_str(",\"microhead_updates\":")
+    out.push_u64(m.microhead_updates)
     out.push_byte('}')
     out.to_str() ?? "{}"
 }
@@ -164,6 +169,12 @@ priv fn metrics_prometheus(eng: zapd.engine.ZapEngine) -> str {
     out.push_u64(m.warm_sam_wins)
     out.push_str("\nzapd_channel_wins_total{source=\"online_transition\"} ")
     out.push_u64(m.transition_wins)
+    out.push_str("\nzapd_channel_wins_total{source=\"micro_head\"} ")
+    out.push_u64(m.microhead_wins)
+    out.push_str("\n# HELP zapd_microhead_updates_total Online Mode 2 micro-head self-distillation updates\n")
+    out.push_str("# TYPE zapd_microhead_updates_total counter\n")
+    out.push_str("zapd_microhead_updates_total ")
+    out.push_u64(m.microhead_updates)
     out.push_byte('\n')
     out.to_str() ?? ""
 }
@@ -193,7 +204,7 @@ priv fn dashboard_html() -> str {
 <body>
 <div class="wrap">
   <h1>ZapD Sidecar</h1>
-  <div class="sub">Universal Block-Parallel Speculative Decoder + ctxir 5-Strata IR &middot; Native Blood v0.2.0</div>
+  <div class="sub">Universal Block-Parallel Speculative Decoder + ctxir 5-Strata IR &middot; Native Blood v0.3.0</div>
   <div class="grid">
     <div class="card"><div class="lbl">Mean &tau; (tok/pass)</div><div class="val accent" id="tau">1.00x</div></div>
     <div class="card"><div class="lbl">Accept Rate</div><div class="val" id="acc">0%</div></div>
@@ -208,6 +219,7 @@ priv fn dashboard_html() -> str {
     <div class="bar-row"><span style="width:130px;">Structural Zap</span><div class="bar-bg"><div class="bar-fg" id="b_str" style="width:0%"></div></div><span id="c_str">0</span></div>
     <div class="bar-row"><span style="width:130px;">Warm SAM</span><div class="bar-bg"><div class="bar-fg" id="b_warm" style="width:0%"></div></div><span id="c_warm">0</span></div>
     <div class="bar-row"><span style="width:130px;">Online Transition</span><div class="bar-bg"><div class="bar-fg" id="b_tr" style="width:0%"></div></div><span id="c_tr">0</span></div>
+    <div class="bar-row"><span style="width:130px;">Mode 2 MicroHead</span><div class="bar-bg"><div class="bar-fg" id="b_mh" style="width:0%"></div></div><span id="c_mh">0</span></div>
   </div>
 </div>
 <script>
@@ -220,10 +232,11 @@ async function tick(){
     document.getElementById('emit').textContent = m.total_emitted;
     document.getElementById('hits').textContent = m.sam_cache_hits;
     document.getElementById('steps').textContent = m.steps;
-    const tot = Math.max(1, m.hot_sam_wins + m.structural_wins + m.warm_sam_wins + m.transition_wins);
+    const tot = Math.max(1, m.hot_sam_wins + m.structural_wins + m.warm_sam_wins + m.transition_wins + (m.microhead_wins || 0));
     const set = (b,c,v) => { document.getElementById(b).style.width = ((v*100)/tot).toFixed(1)+'%'; document.getElementById(c).textContent = v; };
     set('b_hot','c_hot',m.hot_sam_wins); set('b_str','c_str',m.structural_wins);
     set('b_warm','c_warm',m.warm_sam_wins); set('b_tr','c_tr',m.transition_wins);
+    set('b_mh','c_mh',m.microhead_wins || 0);
   } catch(e) {}
 }
 tick(); setInterval(tick, 1000);
@@ -236,7 +249,7 @@ tick(); setInterval(tick, 1000);
 /// Separated from socket I/O so it can be unit-tested deterministically with zero network overhead!
 pub fn handle_request(mut eng: zapd.engine.ZapEngine, method: str, path: str, body: str) -> HttpResponse {
     if method == "GET" && path == "/health" {
-        return ok_json("{\"status\":\"ok\",\"engine\":\"zapd-blood\",\"version\":\"0.2.0\"}")
+        return ok_json("{\"status\":\"ok\",\"engine\":\"zapd-blood\",\"version\":\"0.3.0\"}")
     }
     if method == "GET" && path == "/metrics" {
         return ok_json(metrics_json(eng))

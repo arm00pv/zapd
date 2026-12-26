@@ -38,7 +38,7 @@ Running **Rust `ctxir-proxy` (`v1.18.0`)** + **Native Blood `zapd.exe serve` (`v
 
 - **From `ctxir` ([arm00pv/ctxir](https://github.com/arm00pv/ctxir)):** 5 ordered Cache Strata, recursive canonical JSON, byte-for-byte compatible `ctxir:prefix:v1` BLAKE3 cumulative prefix-hash chains, BLAKE3 Rendezvous (HRW) replica affinity routing, and **prefix-hash-keyed SAM shard caching** ($\mathcal{O}(1)$ mount on cache hit).
 - **From SAM / SuffixDecoding:** $\mathcal{O}(1)$-amortized **Stratum-Weighted Suffix Automaton** with `prev_endpos` historical-match tracking (so online self-extension never masks prior buffer continuations).
-- **From DFlash2 & DSpark:** **Semi-Autoregressive Candidate Path Selector** + **Deduplicated Multi-Branch `DraftTree`** fusing Hot SAM, Warm Session SAM, Canonical Tool Zapper, and an Online Bigram/Trigram Transition Graph to kill suffix decay.
+- **From DFlash2 & DSpark:** **Semi-Autoregressive Candidate Path Selector** + **Deduplicated Multi-Branch `DraftTree`** fusing Hot SAM, Warm Session SAM, Canonical Tool Zapper, Online Bigram/Trigram Transition Graph, and **Mode 2 Online Self-Distilling Micro-Head** (`src/microhead.blood` — predicts 8 horizons in parallel using multi-scale anchor + skip-gram features and learns online from live target rejections with zero offline training).
 - **From DSpark & PARD-2:** **Confidence-Scheduled Dynamic Block Sizing** (the *Zap Controller*) adapting $L \in [L_{\min}, L_{\max}]$ from live target entropy, rolling prefix survival $\hat{\alpha}$, and hardware/batch roofline load — emitting `EscalationHint` signals for `ctxir`'s `EscalationRouter`.
 - **From Blood (`pkg/verify` + `cdylib` + `std.sys.Net`):**
   - **950+ randomized property-based proofs** via `pkg/verify` proving stratum ordering, 100% lossless greedy + multi-branch tree verification, exact KV-cache rollback (`accepted + rollback == draft_len`, `next_kv_len == prev_kv_len + emitted`), and stochastic rejection-sampling bounds.
@@ -46,7 +46,27 @@ Running **Rust `ctxir-proxy` (`v1.18.0`)** + **Native Blood `zapd.exe serve` (`v
 
 ---
 
-## Native Windows Setup (Zero-UAC)
+## One-Command Install (Prebuilt Native Binaries — Windows, Linux & macOS)
+
+```powershell
+# Windows (Scoop)
+scoop bucket add arm00pv https://github.com/arm00pv/scoop-bucket
+scoop install zapd
+
+# Windows PowerShell (SHA-256 verified)
+irm https://raw.githubusercontent.com/arm00pv/zapd/main/scripts/install.ps1 | iex
+```
+
+```sh
+# macOS arm64 / Linux x86-64 (Homebrew)
+brew tap arm00pv/tap
+brew install zapd
+
+# Linux / macOS (SHA-256 verified)
+curl -fsSL https://raw.githubusercontent.com/arm00pv/zapd/main/scripts/install.sh | sh
+```
+
+## Native Windows Dev Setup (Zero-UAC Blood + LLVM)
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\setup-blood-windows.ps1
@@ -103,6 +123,7 @@ python python\zapd_hf_decoder.py --model Qwen/Qwen2.5-0.5B-Instruct --max-new-to
 | `package.blood` | Blood manifest (`ffi.symbols: ["zapd_*"]`, `verify` test dep, Windows PE `VERSIONINFO`) |
 | `src/ir.blood` | Blood-native `ctxir` 5-Strata IR, canonical JSON, exact `ctxir:prefix:v1` BLAKE3 chain & HRW routing |
 | `src/sam.blood` | Stratum-Weighted Suffix Automaton (with `prev_endpos`) + Online Bigram/Trigram Transition Graph |
+| `src/microhead.blood` | **Mode 2** Online Self-Distilling Multi-Horizon Micro-Head (skip-gram features + error-driven rejection updates) |
 | `src/controller.blood` | DFlash2/DSpark Path Selector, Multi-Branch `DraftTree`, Confidence-Scheduled Zap Controller, Lossless Verifiers |
 | `src/engine.blood` | Unified `ZapEngine` (prefix-hash SAM caching + multi-channel drafting) & lossless E2E simulator |
 | `src/server.blood` | Zero-dependency native Blood HTTP/1.1 sidecar (`/zap/*`, `/metrics/prometheus`, live `/ui` dashboard) |

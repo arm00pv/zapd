@@ -21,7 +21,7 @@ priv fn fmt_x100(val: u64) -> str {
 }
 
 priv fn run_bench() needs { std.sys.Stdio } fails { std.sys.IoError, zapd.ir.IrError } {
-    print_line("ZapD v0.2.0 (Blood Native) -- Universal Block-Parallel Decoder + ctxir 5-Strata IR")?
+    print_line("ZapD v0.3.0 (Blood Native) -- Universal Block-Parallel Decoder + ctxir 5-Strata IR")?
     print_line("==================================================================================")?
 
     // Build a realistic multi-turn coding + MCP tool-call ContextFrame using ctxir's 5 Cache Strata.
@@ -101,7 +101,7 @@ priv fn run_bench() needs { std.sys.Stdio } fails { std.sys.IoError, zapd.ir.IrE
     print_line("")?
     print_line("Aggregate ZapD Engine Telemetry:")?
     print_line("  Total steps: ${m.steps} | Emitted: ${m.total_emitted} | Accepted: ${m.total_accepted}/${m.total_drafted} (${m.accept_rate_milli / 10}%)")?
-    print_line("  Channel wins -> HotSAM: ${m.hot_sam_wins}, Structural: ${m.structural_wins}, WarmSAM: ${m.warm_sam_wins}, Transition: ${m.transition_wins}")?
+    print_line("  Channel wins -> HotSAM: ${m.hot_sam_wins}, Structural: ${m.structural_wins}, WarmSAM: ${m.warm_sam_wins}, Transition: ${m.transition_wins}, Mode2-MicroHead: ${m.microhead_wins} (${m.microhead_updates} online updates)")?
     print_line("  Final scheduled block length L: ${m.current_block_len}")?
 }
 
@@ -111,7 +111,7 @@ pub fn main() -> u8 {
         let cmd: str = if args.len() > 0 { args[0] } else { "bench" }
         let res = try {
             if cmd == "version" || cmd == "--version" {
-                print_line("zapd 0.2.0 (Blood native universal block-parallel speculative decoder + ctxir IR)")?
+                print_line("zapd 0.3.0 (Blood native universal block-parallel speculative decoder + ctxir IR)")?
             } else if cmd == "serve" {
                 let port: u16 = 8790
                 let batch_size: u64 = 1

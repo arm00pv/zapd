@@ -1,4 +1,4 @@
-name: Release ZapD Binaries (Windows + Linux)
+name: Release ZapD Binaries (Windows + Linux + macOS)
 
 on:
   push:
@@ -29,16 +29,53 @@ jobs:
           blood build zapd.cli.main -o dist/pkg/zapd
           blood build zapd --emit cdylib --emit-header dist/pkg/zapd.h -o dist/pkg/libzapd.so
           cp python/*.py dist/pkg/python/
+          cp scripts/install.sh dist/pkg/scripts/
           cp README.md LICENSE dist/pkg/
+          cp dist/pkg/libzapd.so dist/libzapd.so
+          python3 python/test_zapd_v02.py
           ARCHIVE="zapd-${GITHUB_REF_NAME}-linux-x86_64.tar.gz"
           tar -czf "dist/${ARCHIVE}" -C dist/pkg .
           (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-linux
           path: |
             dist/zapd-*-linux-x86_64.tar.gz
             dist/zapd-*-linux-x86_64.tar.gz.sha256
+
+  build-macos:
+    name: Build macOS arm64 Archive
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Verify & Build Release Artifacts
+        run: |
+          blood pkg lock
+          blood check
+          blood lint
+          blood test
+          mkdir -p dist/pkg/python dist/pkg/scripts
+          blood build zapd.cli.main -o dist/pkg/zapd
+          blood build zapd --emit cdylib --emit-header dist/pkg/zapd.h -o dist/pkg/libzapd.dylib
+          cp python/*.py dist/pkg/python/
+          cp scripts/install.sh dist/pkg/scripts/
+          cp README.md LICENSE dist/pkg/
+          cp dist/pkg/libzapd.dylib dist/libzapd.dylib
+          python3 python/test_zapd_v02.py
+          ARCHIVE="zapd-${GITHUB_REF_NAME}-macos-arm64.tar.gz"
+          tar -czf "dist/${ARCHIVE}" -C dist/pkg .
+          (cd dist && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-macos
+          path: |
+            dist/zapd-*-macos-arm64.tar.gz
+            dist/zapd-*-macos-arm64.tar.gz.sha256
 
   build-windows:
     name: Build Windows x86-64 Archive
@@ -63,16 +100,15 @@ jobs:
           blood build zapd.cli.main -o dist\pkg\zapd.exe
           blood build zapd --emit cdylib --emit-header dist\pkg\zapd.h -o dist\pkg\zapd.dll
           Copy-Item python\*.py dist\pkg\python\
-          Copy-Item scripts\setup-blood-windows.ps1 dist\pkg\scripts\
+          Copy-Item scripts\*.ps1 dist\pkg\scripts\
           Copy-Item README.md, LICENSE dist\pkg\
-          # Smoke test the packaged DLL + Python v0.2 suite
           Copy-Item dist\pkg\zapd.dll dist\zapd.dll
           python python\test_zapd_v02.py
           $archive = "zapd-$($env:GITHUB_REF_NAME)-windows-x86_64.zip"
           Compress-Archive -Path dist\pkg\* -DestinationPath "dist\$archive" -Force
           $hash = (Get-FileHash "dist\$archive" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $archive" | Set-Content -Encoding ASCII "dist\$archive.sha256"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-windows
           path: |
@@ -81,10 +117,10 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-linux, build-windows]
+    needs: [build-linux, build-macos, build-windows]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
@@ -97,5 +133,5 @@ jobs:
           ls -la artifacts/
           gh release create "${GITHUB_REF_NAME}" artifacts/* \
             --repo "${GITHUB_REPOSITORY}" \
-            --title "ZapD ${GITHUB_REF_NAME} (Native Blood — Windows & Linux)" \
+            --title "ZapD ${GITHUB_REF_NAME} (Native Blood — Windows, Linux & macOS)" \
             --generate-notes

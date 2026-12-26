@@ -1,4 +1,4 @@
-name: ZapD Blood CI (Windows + Linux)
+name: ZapD Blood CI (Windows + Linux + macOS)
 
 on:
   push:
@@ -16,7 +16,7 @@ jobs:
           curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
           sh install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - name: Check, Lint, Test & Build
+      - name: Check, Lint, Test, Build & Python Suite
         run: |
           blood --version
           blood pkg lock
@@ -27,6 +27,30 @@ jobs:
           blood build zapd.cli.main -o dist/zapd
           ./dist/zapd bench
           blood build zapd --emit cdylib --emit-header dist/zapd.h -o dist/libzapd.so
+          python3 python/zapd_bridge.py
+          python3 python/test_zapd_v02.py
+
+  blood-macos:
+    name: Blood Native (macOS arm64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check, Lint, Test, Build & Python Suite
+        run: |
+          blood --version
+          blood pkg lock
+          blood check
+          blood lint
+          blood test --show-output
+          mkdir -p dist
+          blood build zapd.cli.main -o dist/zapd
+          ./dist/zapd bench
+          blood build zapd --emit cdylib --emit-header dist/zapd.h -o dist/libzapd.dylib
           python3 python/zapd_bridge.py
           python3 python/test_zapd_v02.py
 
@@ -42,7 +66,7 @@ jobs:
           Invoke-WebRequest -UseBasicParsing "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1" -OutFile $tmp
           pwsh -File $tmp -Version latest
           "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-      - name: Check, Lint, Test, Build EXE & DLL + Python Bridge
+      - name: Check, Lint, Test, Build EXE & DLL + Python Suite
         shell: pwsh
         run: |
           blood --version

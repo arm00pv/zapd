@@ -39,6 +39,7 @@ pub enum DraftSource {
     WarmSam
     OnlineTransition
     StructuralZap
+    MicroHead
 }
 
 @derive(Eq, Show)

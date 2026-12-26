@@ -22,6 +22,8 @@ pub struct ZapMetrics {
     pub warm_sam_wins: u64
     pub structural_wins: u64
     pub transition_wins: u64
+    pub microhead_wins: u64
+    pub microhead_updates: u64
 }
 
 pub struct ZapEngine {
@@ -29,6 +31,7 @@ pub struct ZapEngine {
     pub warm_sam: zapd.sam.SuffixAutomaton
     pub structural_sam: zapd.sam.SuffixAutomaton
     pub transitions: zapd.sam.OnlineTransitionGraph
+    pub micro_head: zapd.microhead.OnlineMicroHead
     pub controller: zapd.controller.ZapControllerState
     /// Cached Hot SAM shards keyed by ctxir stable prefix BLAKE3 hash for O(1) prefix reuse.
     pub prefix_sam_cache: Map<str, zapd.sam.SuffixAutomaton>
@@ -38,6 +41,7 @@ pub struct ZapEngine {
     pub warm_sam_wins: u64
     pub structural_wins: u64
     pub transition_wins: u64
+    pub microhead_wins: u64
 }
 
 pub fn ZapEngine.new(config: zapd.controller.ZapConfig) -> ZapEngine {
@@ -46,6 +50,7 @@ pub fn ZapEngine.new(config: zapd.controller.ZapConfig) -> ZapEngine {
         warm_sam: zapd.sam.SuffixAutomaton.new()
         structural_sam: zapd.sam.SuffixAutomaton.new()
         transitions: zapd.sam.OnlineTransitionGraph.new()
+        micro_head: zapd.microhead.OnlineMicroHead.new()
         controller: zapd.controller.ZapControllerState.new(config)
         prefix_sam_cache: Map.new()
         sam_cache_hits: 0
@@ -54,6 +59,7 @@ pub fn ZapEngine.new(config: zapd.controller.ZapConfig) -> ZapEngine {
         warm_sam_wins: 0
         structural_wins: 0
         transition_wins: 0
+        microhead_wins: 0
     }
 }
 
@@ -76,6 +82,7 @@ pub fn ZapEngine.ingest_frame(mut eng: ZapEngine, frame: zapd.ir.ContextFrame) -
                 let toks = zapd.sam.fast_utf8_tokens(blk.draft_text())
                 fresh.extend_slice(toks, blk.stratum.rank())
                 eng.transitions.observe_sequence(toks)
+                eng.micro_head.distill_sequence(toks)
                 if blk.stratum == .ToolSet {
                     eng.structural_sam.extend_slice(toks, 1)
                 }
@@ -93,6 +100,7 @@ pub fn ZapEngine.ingest_frame(mut eng: ZapEngine, frame: zapd.ir.ContextFrame) -
             let toks = zapd.sam.fast_utf8_tokens(blk.draft_text())
             eng.hot_sam.extend_slice(toks, blk.stratum.rank())
             eng.transitions.observe_sequence(toks)
+            eng.micro_head.distill_sequence(toks)
         }
     }
 
@@ -110,6 +118,7 @@ pub fn ZapEngine.ingest_tokens(mut eng: ZapEngine, tokens: [u32], strata: [u8]) 
         }
     }
     eng.transitions.observe_sequence(tokens)
+    eng.micro_head.distill_sequence(tokens)
 }
 
 /// Propose the optimal dynamic block-parallel draft using all active ZapD channels +
@@ -130,6 +139,9 @@ pub fn ZapEngine.propose(mut eng: ZapEngine, recent_context: [u32]) -> Option<za
     if eng.transitions.propose(recent_context, std.num.min(scheduled_len, 8u64)) is .Some(span) {
         cands.push(move span)
     }
+    if eng.micro_head.propose(recent_context, std.num.min(scheduled_len, 8u64)) is .Some(span) {
+        cands.push(move span)
+    }
 
     let picked = zapd.controller.select_best_path(
         cands,
@@ -145,6 +157,7 @@ pub fn ZapEngine.propose(mut eng: ZapEngine, recent_context: [u32]) -> Option<za
             .WarmSam => eng.warm_sam_wins += 1
             .StructuralZap => eng.structural_wins += 1
             .OnlineTransition => eng.transition_wins += 1
+            .MicroHead => eng.microhead_wins += 1
         }
         return .Some(draft)
     }
@@ -173,6 +186,9 @@ pub fn ZapEngine.propose_tree(
     if eng.transitions.propose(recent_context, std.num.min(scheduled_len, 8u64)) is .Some(span) {
         cands.push(move span)
     }
+    if eng.micro_head.propose(recent_context, std.num.min(scheduled_len, 8u64)) is .Some(span) {
+        cands.push(move span)
+    }
 
     zapd.controller.build_draft_tree(cands, max_branches, max_nodes)
 }
@@ -199,13 +215,39 @@ pub fn ZapEngine.verify_and_commit(
         entropy_milli,
     )
 
-    // Feed all verified tokens into Hot SAM, Warm Session SAM, and Online Transition Graph.
+    // Error-driven self-distillation: if a draft token was rejected at `accepted_count`,
+    // immediately penalize the wrong guess and reinforce the target's exact correction token!
+    let pre_tail_len = std.num.min(4u64, eng.hot_sam.tokens.len())
+    if outcome.rollback_len > 0 && outcome.accepted_count < draft.len() && outcome.accepted_count < target_next.len() && pre_tail_len > 0 {
+        let anchor_ctx: Vec<u32> = Vec.with_capacity(pre_tail_len)
+        let base_idx = eng.hot_sam.tokens.len() - pre_tail_len
+        for i in 0..pre_tail_len {
+            anchor_ctx.push(eng.hot_sam.tokens[base_idx + i])
+        }
+        eng.micro_head.distill_correction(
+            anchor_ctx,
+            outcome.accepted_count,
+            draft[outcome.accepted_count],
+            target_next[outcome.accepted_count],
+        )
+    }
+
+    // Feed all verified tokens into Hot SAM, Warm Session SAM, Online Transition Graph, and Online Micro-Head.
     for i in 0..outcome.verified_tokens.len() {
         let tok = outcome.verified_tokens[i]
         eng.hot_sam.extend(tok, 3)
         eng.warm_sam.extend(tok, 3)
     }
     eng.transitions.observe_sequence(outcome.verified_tokens)
+    let tail_win = std.num.min(16u64, eng.hot_sam.tokens.len())
+    if tail_win >= 2 {
+        let start_i = eng.hot_sam.tokens.len() - tail_win
+        let slice_vec: Vec<u32> = Vec.with_capacity(tail_win)
+        for i in 0..tail_win {
+            slice_vec.push(eng.hot_sam.tokens[start_i + i])
+        }
+        eng.micro_head.distill_sequence(slice_vec)
+    }
     outcome
 }
 
@@ -235,6 +277,8 @@ pub fn ZapEngine.metrics(eng: ZapEngine) -> ZapMetrics {
         warm_sam_wins: eng.warm_sam_wins
         structural_wins: eng.structural_wins
         transition_wins: eng.transition_wins
+        microhead_wins: eng.microhead_wins
+        microhead_updates: eng.micro_head.updates
     }
 }
 

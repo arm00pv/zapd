@@ -49,6 +49,8 @@ class ZapDNative:
                 root / "zapd.dll",
                 root / "dist" / "libzapd.so",
                 root / "libzapd.so",
+                root / "dist" / "libzapd.dylib",
+                root / "libzapd.dylib",
             ]
             for c in candidates:
                 if c.exists():
