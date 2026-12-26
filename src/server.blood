@@ -243,7 +243,7 @@ priv fn dashboard_html() -> str {
 <body>
 <div class="wrap">
   <h1>ZapD Unified Console</h1>
-  <div class="sub">Prefill Auto-Healing Proxy (ctxir 5-Strata IR) + Block-Parallel Lossless Decoder &middot; Native Blood v1.0.0</div>
+  <div class="sub">Prefill Auto-Healing Proxy (ctxir 5-Strata IR) + Block-Parallel Lossless Decoder &middot; Native Blood v1.1.0</div>
   <div class="lbl" style="margin:0 0 10px;">Decode Engine (Block-Parallel Speculation)</div>
   <div class="grid">
     <div class="card"><div class="lbl">Mean &tau; (tok/pass)</div><div class="val accent" id="tau">1.00x</div></div>
@@ -305,7 +305,7 @@ tick(); setInterval(tick, 1000);
 /// Separated from socket I/O so it can be unit-tested deterministically with zero network overhead!
 pub fn handle_request(mut eng: zapd.engine.ZapEngine, method: str, path: str, body: str) -> HttpResponse {
     if method == "GET" && path == "/health" {
-        return ok_json("{\"status\":\"ok\",\"engine\":\"zapd-blood\",\"version\":\"1.0.0\"}")
+        return ok_json("{\"status\":\"ok\",\"engine\":\"zapd-blood\",\"version\":\"1.1.0\"}")
     }
     if method == "GET" && path == "/metrics" {
         return ok_json(metrics_json(eng))

@@ -47,7 +47,7 @@ priv fn read_text_file(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fai
 
 priv fn run_bench(as_json: bool) needs { std.sys.Stdio } fails { std.sys.IoError, zapd.ir.IrError } {
     if !as_json {
-        print_line("ZapD v1.0.0 (Blood Native) -- Universal Block-Parallel Decoder + ctxir 5-Strata IR")?
+        print_line("ZapD v1.1.0 (Blood Native) -- Universal Block-Parallel Decoder + ctxir 5-Strata IR")?
         print_line("==================================================================================")?
     }
 
@@ -121,7 +121,7 @@ priv fn run_bench(as_json: bool) needs { std.sys.Stdio } fails { std.sys.IoError
 
     if as_json {
         let out = std.bytes.Bytes.with_capacity(512)
-        out.push_str("{\"version\":\"1.0.0\",\"stable_prefix_hash\":")
+        out.push_str("{\"version\":\"1.1.0\",\"stable_prefix_hash\":")
         zapd.ir.push_json_str(mut out, h1)
         out.push_str(",\"prefix_reuse_pct\":")
         out.push_u64(hit_pct)
@@ -170,7 +170,7 @@ pub fn main() -> u8 {
         let as_json = has_flag(args, "--json")
         let res = try {
             if cmd == "help" || cmd == "--help" || cmd == "-h" {
-                print_line("ZapD v1.0.0 — Universal Block-Parallel Speculative Decoder + ctxir Context IR (Native Blood)")?
+                print_line("ZapD v1.1.0 — Universal Block-Parallel Speculative Decoder + ctxir Context IR (Native Blood)")?
                 print_line("")?
                 print_line("Usage: zapd <command> [options]")?
                 print_line("")?
@@ -186,7 +186,7 @@ pub fn main() -> u8 {
                 print_line("  hash    [text]                                         Compute ctxir:prefix:v1 BLAKE3 prefix hash")?
                 print_line("  version                                                Print version info")?
             } else if cmd == "version" || cmd == "--version" {
-                print_line("zapd 1.0.0 (Blood native universal block-parallel speculative decoder + ctxir IR + auto-healing proxy)")?
+                print_line("zapd 1.1.0 (Blood native universal block-parallel speculative decoder + ctxir IR + auto-healing proxy)")?
             } else if cmd == "proxy" {
                 let port: u16 = 8791
                 let batch_size: u64 = 1

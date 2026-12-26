@@ -255,7 +255,7 @@ pub fn serve_proxy(
     let eng = zapd.engine.ZapEngine.new(cfg)
     let stats = ProxyStats.new()
 
-    std.sys.Stdio.write_out("ZapD v1.0.0 Auto-Healing Reverse Proxy + Sidecar (Blood Native)\n")?
+    std.sys.Stdio.write_out("ZapD v1.1.0 Auto-Healing Reverse Proxy + Sidecar (Blood Native)\n")?
     std.sys.Stdio.write_out("  Listen    : http://127.0.0.1:${port}\n")?
     for i in 0..endpoints.len() {
         std.sys.Stdio.write_out("  Upstream ${i} : ${endpoints[i].raw_url}\n")?

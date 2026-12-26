@@ -146,7 +146,7 @@ def main() -> int:
         for _ in range(50):
             try:
                 with urllib.request.urlopen(f"{proxy_url}/health", timeout=1) as r:
-                    if r.status == 200 and "1.0.0" in r.read().decode("utf-8"):
+                    if r.status == 200 and "1.1.0" in r.read().decode("utf-8"):
                         ready = True
                         break
             except Exception:

@@ -2,6 +2,14 @@
 
 All notable changes to **ZapD** are documented here.
 
+## [v1.1.0] — 2026-12-26
+- **Drop-In C++17 `llama.cpp` Speculative Plugin (`c_integration/zapd_llama_spec_plugin.hpp`):**
+  - Ergonomic RAII `zapd::LlamaSpeculativeEngine` class wrapping Blood `libzapd` for flat-block drafting, multi-branch `DraftTree` verification, exact KV-cache rollback, cross-tokenizer UTF-8 byte spillover, and `ctxir:prefix:v1` BLAKE3 hashing.
+  - Verified with `clang++ -std=c++17` (`c_integration/test_cpp_plugin.cpp`: **`6.83x`** pass reduction, `82` → `13` passes, `100% lossless`) across Windows, Linux, and macOS CI and CMake (`c_integration/CMakeLists.txt`).
+- **100% Pure-Blood Full-Stack Prefill + Decode Benchmark (`python/zapd_pure_blood_fullstack.py`):**
+  - Verified live against Ollama `lfm3:latest` using ONLY the native Blood `zapd` binary (`zapd proxy` + `zapd stdio`, zero Rust proxy, zero external deps): dynamically healed unknown custom headers (`Workspace dirty files: N`), locked `X-ZapD-Prefix-Hash`, and achieved **`4.20x`** Turn-3 / **`2.30x`** aggregate lossless decode (`562` tokens in `244` passes).
+- **Updated Free Colab T4 GPU Notebook (`notebooks/ZapD_Free_GPU_Benchmark.ipynb`):** Added Cell 4 verifying `zapd lint`, `zapd compile anthropic`, and cross-tokenizer `byte_propose` alongside real GPU wall-clock benchmarks.
+
 ## [v1.0.0] — 2026-12-26
 - **Unified Prefill + Decode Live Console (`/ui`) & Prometheus Telemetry:**
   - Upgraded `/ui`, `/metrics`, and `/metrics/prometheus` to surface both **Prefill Auto-Healing** (`zapd_proxy_requests_total`, `zapd_proxy_chat_healed_total`, `zapd_proxy_lines_healed_total`, `zapd_proxy_prefix_hits_total`, `zapd_proxy_failovers_total`) and **Decode Speculation** (`zapd_mean_tau_milli`, channel wins, `ctxir` SAM hits) in one unified zero-dependency dashboard.

@@ -24,5 +24,9 @@ endif()
 add_executable(test_c_abi test_c_abi.c)
 target_link_libraries(test_c_abi PRIVATE zapd)
 
+add_executable(test_cpp_plugin test_cpp_plugin.cpp)
+target_link_libraries(test_cpp_plugin PRIVATE zapd)
+
 enable_testing()
 add_test(NAME zapd_c_abi_test COMMAND test_c_abi)
+add_test(NAME zapd_cpp_plugin_test COMMAND test_cpp_plugin)
