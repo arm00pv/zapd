@@ -10,7 +10,7 @@ jobs:
     name: Blood Native (Linux x86-64)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Blood
         run: |
           curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
@@ -32,9 +32,7 @@ jobs:
     name: Blood Native (Windows x86-64)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          eol: lf
+      - uses: actions/checkout@v7
       - name: Install Blood + Verify Toolchain
         shell: pwsh
         run: |

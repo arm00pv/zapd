@@ -8,19 +8,28 @@
 
 ---
 
-## Measured Live Results (Local Ollama `lfm3:latest` via Native Blood Sidecar on Windows 11)
+## Measured Live Results (Local Ollama + Rust `ctxir-proxy` + Native Blood `ZapD` on Windows 11)
 
-Reproducible via `python python/ollama_live_bench.py --model lfm3:latest`:
+### 1. Multi-Model Live Ollama Benchmarks (`python python/ollama_live_bench.py`)
 
-| Live Workload (`lfm3:latest`, `temperature=0`) | AR Forward Passes | ZapD Forward Passes | Mean $\tau$ (Pass Reduction) | Lossless? |
-| :--- | ---: | ---: | ---: | :---: |
-| **1. Live Code Refactor (`MemorySlice` Copy-Zap)** | `144` | **`22`** | **`6.55x`** | `100% Exact` |
-| **2. Live Structured MCP Tool Call (`ToolSet` Structural Zap)** | `102` | **`38`** | **`2.68x`** | `100% Exact` |
-| **3. Live Turn-2 Summary (Warm SAM + Session Reuse)** | `199` | **`117`** | **`1.70x`** | `100% Exact` |
-| **Aggregate Live Session (`zapd_mean_tau_milli`)** | **`445`** | **`177`** | **`2.52x`** | **`100% Exact`** |
+| Local Ollama Model | Workload (`temperature=0`) | AR Passes | ZapD Passes | Mean $\tau$ (Pass Reduction) | Lossless? |
+| :--- | :--- | ---: | ---: | ---: | :---: |
+| **`lfm3-omni:latest`** (1.7B) | Live Code Refactor (`MemorySlice` Copy-Zap) | `129` | **`21`** | **`6.14x`** | `100% Exact` |
+| **`lfm3-omni:latest`** (1.7B) | Live Structured MCP Tool Call (`ToolSet` Zap) | `84` | **`12`** | **`7.00x`** | `100% Exact` |
+| **`lfm3-omni:latest`** (1.7B) | Live Turn-2 Summary (Warm SAM Reuse) | `49` | **`35`** | **`1.40x`** | `100% Exact` |
+| **`lfm3-omni:latest`** (1.7B) | **Aggregate (`zapd_mean_tau_milli 3867`)** | **`262`** | **`68`** | **`3.87x`** | **`100% Exact`** |
+| **`lfm3:latest`** (1.7B) | Live Code Refactor (`MemorySlice` Copy-Zap) | `144` | **`22`** | **`6.55x`** | `100% Exact` |
+| **`lfm3:latest`** (1.7B) | Live Structured MCP Tool Call (`ToolSet` Zap) | `102` | **`38`** | **`2.68x`** | `100% Exact` |
+| **`lfm3:latest`** (1.7B) | Live Turn-2 Summary (Warm SAM Reuse) | `199` | **`117`** | **`1.70x`** | `100% Exact` |
+| **`lfm3:latest`** (1.7B) | **Aggregate (`zapd_mean_tau_milli 2519`)** | **`445`** | **`177`** | **`2.52x`** | **`100% Exact`** |
 
+### 2. Full-Stack Live Prefill + Decode (`python python/ctxir_zapd_stack.py`)
+Running **Rust `ctxir-proxy` (`v1.18.0`)** + **Native Blood `zapd.exe serve` (`v0.1.0`)** side-by-side in front of local Ollama `lfm3:latest` with deliberately volatile system headers (`Step N of 2 | Timestamp: ...`):
+
+- **Prefill Side (`ctxir-proxy` auto-healing):** Turn 1 TTFT `29,652 ms` → Turn 2 TTFT **`7,184 ms` (`-75.8%` TTFT / `4.13x` faster prefill)**
+- **Decode Side (Native Blood `ZapD`):** Turn 1 **`3.51x`** (`130` → `37` passes), Turn 2 **`1.69x`** (`150` → `89` passes, $\mathcal{O}(1)$ `SAM cache hits=1`), **`2.23x` aggregate**, **`100% lossless`**
 - **Byte-for-Byte `ctxir` BLAKE3 Parity:** Blood `zapd.dll` and Rust `ctxir-core` emit identical 64-char hex `ctxir:prefix:v1` cumulative prefix hashes (`e61ff4f94cd9f827...`).
-- **In-Process C-ABI Speed:** `78.8 µs/call` from Python 3.14 `ctypes` into zero-`Unsafe` Blood `zapd.dll` (`16`-token block proposal).
+- **In-Process C-ABI Speed:** `76.6 µs/call` from Python 3.14 `ctypes` into zero-`Unsafe` Blood `zapd.dll` (`16`-token block proposal + `DraftTree` verification).
 - **Zero-Training & Model-Agnostic:** Operates purely on target `u32` token IDs — zero draft weights to train, works across any tokenizer or LLM family.
 
 ---
@@ -73,7 +82,10 @@ blood build zapd --emit cdylib --emit-header dist\zapd.h -o dist\zapd.dll
 python python\zapd_bridge.py
 
 # 6. Run live end-to-end benchmark against a local Ollama model (127.0.0.1:11434)
-python python\ollama_live_bench.py --model lfm3:latest
+python python\ollama_live_bench.py --model lfm3-omni:latest
+
+# 7. Run full-stack Rust ctxir-proxy + Native Blood ZapD + Local Ollama SSE demo
+python python\ctxir_zapd_stack.py --model lfm3:latest
 ```
 
 ---

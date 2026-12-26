@@ -86,25 +86,38 @@ def stream_ollama_chat(
     num_predict: int = 160,
     think: bool = False,
 ) -> Tuple[str, List[str], float, float]:
-    """Stream real tokens from local Ollama on IPv4 127.0.0.1:11434."""
+    """Stream real tokens from local Ollama on IPv4 127.0.0.1:11434 (auto-handles thinking & non-thinking models)."""
     url = f"{base_url.rstrip('/')}/api/chat"
-    payload = {
-        "model": model,
-        "messages": messages,
-        "stream": True,
-        "think": think,
-        "options": {"temperature": 0.0, "num_predict": num_predict},
-    }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
+
+    def _open(include_think: bool):
+        payload: dict = {
+            "model": model,
+            "messages": messages,
+            "stream": True,
+            "options": {"temperature": 0.0, "num_predict": num_predict},
+        }
+        if include_think:
+            payload["think"] = think
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        return urllib.request.urlopen(req, timeout=120.0)
+
     t0 = time.perf_counter()
     ttft_ms = 0.0
     pieces: List[str] = []
-    with urllib.request.urlopen(req, timeout=120.0) as resp:
+    try:
+        resp_cm = _open(include_think=True)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 400:
+            resp_cm = _open(include_think=False)
+        else:
+            raise
+
+    with resp_cm as resp:
         for raw_line in resp:
             if not raw_line.strip():
                 continue
@@ -206,6 +219,7 @@ def main() -> None:
     parser.add_argument("--ollama", default="http://127.0.0.1:11434", help="Local Ollama base URL")
     parser.add_argument("--model", default="lfm3:latest", help="Local Ollama model name")
     parser.add_argument("--port", type=int, default=8791, help="Port for native Blood ZapD sidecar")
+    parser.add_argument("--num-predict", type=int, default=140, help="Max tokens per Ollama prompt")
     args = parser.parse_args()
 
     zapd_exe = ROOT / "dist" / "zapd.exe"
@@ -320,7 +334,7 @@ def main() -> None:
         print("=" * 86)
 
         for title, blocks, messages in workloads:
-            text, pieces, ttft_ms, tok_s = stream_ollama_chat(args.ollama, args.model, messages, num_predict=140)
+            text, pieces, ttft_ms, tok_s = stream_ollama_chat(args.ollama, args.model, messages, num_predict=args.num_predict)
             target_toks = chunk_to_tokens(text)
             stats = replay_live_stream_through_sidecar(sidecar_url, blocks, target_toks, reset_hot=True)
             print(f"\n{title}")
