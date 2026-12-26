@@ -149,8 +149,10 @@ python python\zapd_hf_decoder.py --model Qwen/Qwen2.5-1.5B-Instruct --max-new-to
 | `src/server.blood` | Zero-dependency native Blood HTTP/1.1 sidecar (`/zap/*`, `/metrics/prometheus`, live `/ui` dashboard) |
 | `src/ffi.blood` | Memory-safe `@export("zapd_*")` C-ABI for `zapd.dll` + auto-generated `zapd.h` |
 | `src/gguf.blood` | Zero-dependency native Blood GGUF v2/v3 header parser & hardware roofline auto-calibrator (`zapd inspect`) |
-| `src/stdio_worker.blood` | Persistent zero-TCP NDJSON pipe worker (`zapd stdio`, `79.9 µs/call` RTT) |
-| `c_integration/zapd_llama_adapter.h` | Drop-in header-only C/C++ adapter for `llama.cpp` linking directly against Blood `zapd.h` + `libzapd` |
+| `src/byte_align.blood` | **Mode 3 Foundation:** Cross-Tokenizer UTF-8 Byte-Level SAM + boundary-safe aligner (`zapd_byte_propose`, `/zap/byte_propose`) |
+| `src/stdio_worker.blood` | Persistent zero-TCP NDJSON pipe worker (`zapd stdio`, `55.0 µs/call` RTT) |
+| `c_integration/zapd_llama_adapter.h` | Drop-in header-only C/C++ adapter for `llama.cpp` (flat block, `DraftTree`, & UTF-8 Byte Zap via `zapd.h`) |
+| `c_integration/CMakeLists.txt` | Ready-to-link CMake `zapd` INTERFACE target for C/C++ inference engines (`llama.cpp`) |
 | `c_integration/test_c_abi.c` | Native C11 verification harness compiled & run with Clang on Windows, Linux, and macOS CI |
 | `notebooks/ZapD_Free_GPU_Benchmark.ipynb` | 1-click Google Colab (Free T4 GPU) / Kaggle real GPU wall-clock benchmark notebook |
 | `src/zapd_tests.blood` | 12 unit & `pkg/verify` property tests (950 randomized trials) |

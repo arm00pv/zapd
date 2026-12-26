@@ -387,7 +387,7 @@ test "verify: property proof of Mode 2 MicroHead bounded weights and exact singl
 test "stdio: persistent NDJSON worker dispatches ingest, propose, commit, metrics, and quit" {
     let eng = zapd.engine.ZapEngine.new(zapd.controller.ZapConfig {})
     let (ok1, r1) = zapd.stdio_worker.dispatch_ndjson_line(mut eng, "{\"op\":\"health\"}")
-    assert ok1 && r1.contains("0.5.0")
+    assert ok1 && r1.contains("0.6.0")
 
     let (ok2, r2) = zapd.stdio_worker.dispatch_ndjson_line(
         mut eng,
@@ -458,4 +458,34 @@ test "gguf: binary GGUF v3 header parser extracts arch/dims and calibrates roofl
     assert rec1.recommended_min_block == 2
     let rec8 = zapd.gguf.calibrate_roofline(sum, 8)
     assert rec8.recommended_max_block == 8
+}
+
+test "byte_align: cross-tokenizer UTF-8 byte zapper never splits multi-byte codepoints" {
+    let sam = zapd.byte_align.ByteSuffixAutomaton.new()
+    // Includes ASCII + 2-byte UTF-8 (é) + 3-byte UTF-8 (→, τ) + 4-byte UTF-8 emoji (⚡)
+    let corpus = "ZapD ⚡ achieves τ → 6.55x café lossless!"
+    sam.extend_bytes(corpus)
+
+    // Cut at tight byte budgets (1..20 bytes) and verify EVERY returned proposal is strictly valid UTF-8!
+    for cap in 1u64..20u64 {
+        if sam.propose_bytes("Notice ZapD ", cap) is .Some(c) {
+            assert c.byte_len <= cap
+            assert c.text.len() == c.byte_len
+            let _ = std.text.from_utf8_slice(std.bytes.of_str(c.text))?
+        }
+    }
+    let full = sam.propose_bytes("Notice ZapD ", 32)
+    assert full is .Some(c) && c.text.starts_with("⚡ achieves τ")
+}
+
+test "verify: property proof of utf8_safe_prefix_len never splitting any UTF-8 scalar" {
+    verify.property(seed: 2030, trials: 150) { mut t =>
+        let sample = "ZapD ⚡ τ=6.55x → café 日本語 lossless"
+        let raw = std.bytes.of_str(sample)
+        let cut = t.uint_span(0, raw.len())
+        let safe = zapd.byte_align.utf8_safe_prefix_len(raw.view_of()[0..cut])
+        if safe > cut { return false }
+        let check = try std.text.from_utf8_slice(raw.view_of()[0..safe])
+        check.is_ok()
+    }
 }

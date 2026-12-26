@@ -56,5 +56,34 @@ int main(void) {
         (unsigned long long)info.entropy_milli,
         (unsigned long long)info.next_block_len
     );
+
+    /* 3. Exercise DraftTree multi-branch proposal + lossless tree verification from C11 */
+    uint32_t tree_toks[16];
+    uint64_t tree_pars[16];
+    size_t n_nodes = zapd_llama_propose_tree(&st, prompt, 10, strata, 10, recent, 4, 2, tree_toks, tree_pars, 16);
+    assert(blood_last_trap_code() == 0);
+    assert(n_nodes >= 4);
+    uint32_t node_next[16];
+    memset(node_next, 0, sizeof(node_next));
+    node_next[0] = 60;
+    node_next[1] = 70;
+    node_next[2] = 888;
+    zapd_llama_step_out tree_info;
+    size_t t_emit = zapd_llama_commit_tree(&st, tree_toks, tree_pars, n_nodes, 50, node_next, 200, verified, 32, &tree_info);
+    assert(blood_last_trap_code() == 0);
+    assert(tree_info.accepted == 3 && t_emit == 4 && verified[3] == 888);
+    printf("[C11 -> Blood] DraftTree verify OK: nodes=%zu accepted=%llu next_kv=%llu\n",
+           n_nodes, (unsigned long long)tree_info.accepted, (unsigned long long)tree_info.next_kv_len);
+
+    /* 4. Exercise Cross-Tokenizer UTF-8 Byte-Level Zapper from C11 */
+    const char *corpus = "pub fn verify_greedy_lossless(draft: [u32]) -> VerificationOutcome";
+    const char *recent_txt = "We refactor verify_greedy";
+    char byte_out[65];
+    memset(byte_out, 0, sizeof(byte_out));
+    size_t nb = zapd_llama_byte_propose(corpus, strlen(corpus), recent_txt, strlen(recent_txt), byte_out, 32);
+    assert(blood_last_trap_code() == 0);
+    assert(nb > 0);
+    assert(strncmp(byte_out, "_lossless(draft: [u32])", 23) == 0);
+    printf("[C11 -> Blood] Cross-Tokenizer UTF-8 Byte Zap OK (%zu bytes): \"%s\"\n", nb, byte_out);
     return 0;
 }

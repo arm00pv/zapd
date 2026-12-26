@@ -1,0 +1,251 @@
+namespace zapd.byte_align
+
+// Cross-Tokenizer UTF-8 Byte-Level Suffix Automaton + UTF-8 Boundary Aligner (Mode 3 Foundation).
+//
+// Enables seamless warm-session draft transfer across DIFFERENT LLM families and tokenizers
+// (e.g., local Ollama LFM3 spilling over to cloud DeepSeek-763B, or Qwen escalating to Llama/Gemma
+// via `ctxir-proxy` / `EscalationRouter`).
+//
+// Guarantees that every proposed byte span ends strictly on a valid UTF-8 codepoint boundary
+// (never splitting multi-byte UTF-8 sequences), making re-tokenization into any target BPE
+// tokenizer 100% safe and lossless.
+
+pub struct ByteSamState {
+    pub len: u64
+    pub link: u64
+    pub endpos: u64
+    pub prev_endpos: u64
+    pub next: Map<u8, u64>
+}
+
+pub struct ByteSuffixAutomaton {
+    pub states: Vec<ByteSamState>
+    pub bytes: Vec<u8>
+    pub last: u64
+}
+
+@derive(Eq, Show)
+pub struct ByteCandidate {
+    pub text: str
+    pub byte_len: u64
+    pub match_len: u64
+    pub confidence_milli: u32
+}
+
+pub fn ByteSuffixAutomaton.new() -> ByteSuffixAutomaton {
+    let root = ByteSamState {
+        len: 0
+        link: std.u64.MAX
+        endpos: 0
+        prev_endpos: std.u64.MAX
+        next: Map.new()
+    }
+    let states: Vec<ByteSamState> = []
+    states.push(move root)
+    ByteSuffixAutomaton {
+        states
+        bytes: []
+        last: 0
+    }
+}
+
+/// Extend the byte-level Suffix Automaton by one byte in O(1) amortized time.
+pub fn ByteSuffixAutomaton.extend_byte(mut sam: ByteSuffixAutomaton, b: u8) {
+    let pos = sam.bytes.len()
+    sam.bytes.push(b)
+
+    let cur = sam.states.len()
+    let prev_len = sam.states[sam.last].len
+    sam.states.push(ByteSamState {
+        len: prev_len + 1
+        link: 0
+        endpos: pos
+        prev_endpos: std.u64.MAX
+        next: Map.new()
+    })
+
+    let p = sam.last
+    while p != std.u64.MAX && !sam.states[p].next.contains(b) {
+        sam.states[p].next.insert(b, cur)
+        p = sam.states[p].link
+    }
+
+    if p == std.u64.MAX {
+        sam.states[cur].link = 0
+    } else {
+        let q = sam.states[p].next.lookup(b) ?? 0
+        if sam.states[p].len + 1 == sam.states[q].len {
+            sam.states[cur].link = q
+            if sam.states[q].endpos < pos {
+                sam.states[q].prev_endpos = sam.states[q].endpos
+                sam.states[q].endpos = pos
+            }
+        } else {
+            let clone_idx = sam.states.len()
+            let cloned_next = sam.states[q].next.clone()
+            let cloned_link = sam.states[q].link
+            let cloned_prev_end = sam.states[q].endpos
+            sam.states.push(ByteSamState {
+                len: sam.states[p].len + 1
+                link: cloned_link
+                endpos: pos
+                prev_endpos: cloned_prev_end
+                next: cloned_next
+            })
+            while p != std.u64.MAX && (sam.states[p].next.lookup(b) ?? std.u64.MAX) == q {
+                sam.states[p].next.insert(b, clone_idx)
+                p = sam.states[p].link
+            }
+            sam.states[q].link = clone_idx
+            sam.states[cur].link = clone_idx
+        }
+    }
+    sam.last = cur
+}
+
+pub fn ByteSuffixAutomaton.extend_bytes(mut sam: ByteSuffixAutomaton, data: [u8]) {
+    // Keep indexing bounded for huge corpora by taking at most trailing 8192 bytes per chunk.
+    let start: u64 = if data.len() > 8192 { data.len() - 8192 } else { 0 }
+    for i in start..data.len() {
+        sam.extend_byte(data[i])
+    }
+}
+
+/// Return the longest valid UTF-8 prefix length `<= slice.len()` so we NEVER cut mid-codepoint.
+pub fn utf8_safe_prefix_len(slice: [u8]) -> u64 {
+    let n = slice.len()
+    if n == 0 { return 0 }
+    // Check if the trailing 1..4 bytes form an incomplete multi-byte UTF-8 sequence.
+    let back: u64 = 1
+    let max_back = std.num.min(n, 4u64)
+    while back <= max_back {
+        let idx = n - back
+        let b = slice[idx]
+        if (b & 0x80) == 0 {
+            // Trailing byte (or preceding byte) is ASCII -> if back == 1, whole slice ends cleanly!
+            return if back == 1 { n } else { n - (back - 1) }
+        }
+        if (b & 0xC0) != 0x80 {
+            // Found UTF-8 leading byte at `idx`! Determine expected codepoint byte width.
+            let expected: u64 = if (b & 0xE0) == 0xC0 {
+                2
+            } else if (b & 0xF0) == 0xE0 {
+                3
+            } else if (b & 0xF8) == 0xF0 {
+                4
+            } else {
+                // Invalid lead byte: cut before it
+                return idx
+            }
+            if back >= expected {
+                // Complete codepoint! Any extra continuation bytes beyond `expected` are trimmed.
+                return idx + expected
+            } else {
+                // Incomplete trailing codepoint: trim back to `idx`!
+                return idx
+            }
+        }
+        back += 1
+    }
+    // Slice ended with >4 continuation bytes -> trim them off.
+    n - max_back
+}
+
+/// Skip any leading UTF-8 continuation bytes (`0x80..0xBF`) so a slice starts cleanly on a scalar boundary.
+pub fn utf8_safe_start_offset(slice: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < slice.len() && (slice[i] & 0xC0) == 0x80 {
+        i += 1
+    }
+    i
+}
+
+/// Query the byte-level SAM for the longest historical UTF-8 suffix match and return a
+/// UTF-8-boundary-safe continuation span of up to `max_bytes` bytes.
+pub fn ByteSuffixAutomaton.propose_bytes(
+    sam: ByteSuffixAutomaton,
+    context: [u8],
+    max_bytes: u64,
+) -> Option<ByteCandidate> {
+    if sam.bytes.is_empty() || context.is_empty() || max_bytes == 0 {
+        return .None
+    }
+
+    let window: u64 = 256
+    let start: u64 = if context.len() > window { context.len() - window } else { 0 }
+    let state: u64 = 0
+    let match_len: u64 = 0
+
+    for i in start..context.len() {
+        let b = context[i]
+        while state != 0 && !sam.states[state].next.contains(b) {
+            state = sam.states[state].link
+            if state == std.u64.MAX {
+                state = 0
+                match_len = 0
+                break
+            }
+            match_len = sam.states[state].len
+        }
+        if sam.states[state].next.get_view(b) is .Some(next_st) {
+            state = next_st.to_owned()
+            match_len += 1
+        } else {
+            state = 0
+            match_len = 0
+        }
+    }
+
+    if match_len < 3 {
+        return .None
+    }
+
+    // Walk suffix links to find the deepest historical occurrence with continuation bytes.
+    let cur_st = state
+    let cur_match = match_len
+    let steps: u64 = 0
+    while cur_st != 0 && cur_st != std.u64.MAX && steps < 16 {
+        let ep = sam.states[cur_st].endpos
+        let hit_pos: u64 = if ep + 1 < sam.bytes.len() {
+            ep + 1
+        } else {
+            let pep = sam.states[cur_st].prev_endpos
+            if pep != std.u64.MAX && pep + 1 < sam.bytes.len() { pep + 1 } else { std.u64.MAX }
+        }
+        if hit_pos != std.u64.MAX {
+            let raw_take = std.num.min(max_bytes, sam.bytes.len() - hit_pos)
+            let raw_slice = sam.bytes.view_of()[hit_pos..(hit_pos + raw_take)]
+            let lead_skip = utf8_safe_start_offset(raw_slice)
+            if lead_skip < raw_slice.len() {
+                let aligned_slice = raw_slice[lead_skip..]
+                let safe_len = utf8_safe_prefix_len(aligned_slice)
+                if safe_len > 0 {
+                    let final_slice = aligned_slice[0..safe_len]
+                    if (try std.text.from_utf8_slice(final_slice)).ok() is .Some(text) {
+                        let conf: u32 = if cur_match >= 16 {
+                            950
+                        } else if cur_match >= 8 {
+                            870
+                        } else if cur_match >= 5 {
+                            780
+                        } else {
+                            660
+                        }
+                        return .Some(ByteCandidate {
+                            text
+                            byte_len: safe_len
+                            match_len: cur_match
+                            confidence_milli: conf
+                        })
+                    }
+                }
+            }
+        }
+        cur_st = sam.states[cur_st].link
+        if cur_st != 0 && cur_st != std.u64.MAX {
+            cur_match = sam.states[cur_st].len
+        }
+        steps += 1
+    }
+    .None
+}

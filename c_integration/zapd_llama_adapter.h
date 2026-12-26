@@ -138,6 +138,96 @@ static inline size_t zapd_llama_commit(
     return (size_t)emitted;
 }
 
+static inline size_t zapd_llama_propose_tree(
+    const zapd_llama_state *st,
+    const uint32_t *prompt_tokens,
+    size_t prompt_len,
+    const uint8_t *prompt_strata,
+    size_t strata_len,
+    const uint32_t *recent_tokens,
+    size_t recent_len,
+    uint64_t max_branches,
+    uint32_t *out_tokens,
+    uint64_t *out_parents,
+    size_t max_nodes
+) {
+    uint32_t conf_scratch[64];
+    size_t cap = max_nodes < 64 ? max_nodes : 64;
+    (void)st;
+    return (size_t)zapd_propose_tree(
+        prompt_tokens, prompt_len,
+        prompt_strata, strata_len,
+        recent_tokens, recent_len,
+        max_branches, (uint64_t)cap,
+        out_tokens, cap,
+        out_parents, cap,
+        conf_scratch, cap
+    );
+}
+
+static inline size_t zapd_llama_commit_tree(
+    zapd_llama_state *st,
+    const uint32_t *tree_tokens,
+    const uint64_t *tree_parents,
+    size_t n_nodes,
+    uint32_t root_target_tok,
+    const uint32_t *node_target_next,
+    uint64_t prev_kv_len,
+    uint32_t *out_verified,
+    size_t out_verified_cap,
+    zapd_llama_step_out *out_info
+) {
+    uint64_t stats[4] = {0, 0, 0, 0};
+    uint64_t emitted = zapd_verify_tree(
+        tree_tokens, n_nodes,
+        tree_parents, n_nodes,
+        root_target_tok,
+        node_target_next, n_nodes,
+        prev_kv_len,
+        out_verified, out_verified_cap,
+        stats, 4
+    );
+    uint64_t next_ctrl[5] = {0, 0, 0, 0, 0};
+    uint64_t entropy = stats[0] > 0 ? 350 : 1200;
+    zapd_controller_step(
+        stats[0], (uint64_t)n_nodes, entropy, st->batch_size,
+        st->min_block, st->max_block,
+        st->ema_alpha_milli, st->ema_tau_milli, st->block_len, st->stall_streak,
+        next_ctrl, 5
+    );
+    st->block_len = next_ctrl[0];
+    st->ema_alpha_milli = next_ctrl[1];
+    st->ema_tau_milli = next_ctrl[2];
+    st->stall_streak = next_ctrl[3];
+    st->escalation_code = next_ctrl[4];
+
+    if (out_info) {
+        out_info->accepted = stats[0];
+        out_info->rollback_len = stats[1];
+        out_info->emitted = emitted;
+        out_info->next_kv_len = stats[3];
+        out_info->next_block_len = st->block_len;
+        out_info->entropy_milli = entropy;
+    }
+    return (size_t)emitted;
+}
+
+static inline size_t zapd_llama_byte_propose(
+    const char *corpus_utf8,
+    size_t corpus_len,
+    const char *recent_utf8,
+    size_t recent_len,
+    char *out_utf8,
+    size_t max_bytes
+) {
+    return (size_t)zapd_byte_propose(
+        (const uint8_t *)corpus_utf8, corpus_len,
+        (const uint8_t *)recent_utf8, recent_len,
+        (uint64_t)max_bytes,
+        (uint8_t *)out_utf8, max_bytes
+    );
+}
+
 #ifdef __cplusplus
 }
 #endif

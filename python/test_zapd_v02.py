@@ -198,6 +198,17 @@ class ZapDV02Tests(unittest.TestCase):
         self.assertEqual(vr.verified_tokens, [40, 50, 60, 888])
         self.assertEqual(vr.next_kv_len, 204)
 
+    def test_cross_tokenizer_utf8_byte_propose_via_dll(self) -> None:
+        # Transfers warm session memory across arbitrary tokenizers (Qwen -> DeepSeek -> Llama)
+        # while strictly preserving multi-byte UTF-8 boundaries (emoji, math symbols, accented chars)!
+        corpus = "ZapD ⚡ achieves τ → 6.55x on café 日本語 lossless decoding!"
+        for cap in range(1, 24):
+            prop = self.native.byte_propose(corpus, "Notice ZapD ", max_bytes=cap)
+            self.assertLessEqual(len(prop.encode("utf-8")), cap)
+            # Round-trip UTF-8 decode already verified inside byte_propose()
+        full = self.native.byte_propose(corpus, "Notice ZapD ", max_bytes=48)
+        self.assertTrue(full.startswith("⚡ achieves τ → 6.55x"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

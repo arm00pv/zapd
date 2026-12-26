@@ -132,6 +132,14 @@ class ZapDNative:
         self._lib.zapd_entropy_milli.argtypes = [c_u32_p, c_size]
         self._lib.zapd_entropy_milli.restype = c_u64
 
+        self._lib.zapd_byte_propose.argtypes = [
+            c_u8_p, c_size,   # corpus_utf8
+            c_u8_p, c_size,   # recent_utf8
+            c_u64,            # max_bytes
+            c_u8_p, c_size,   # out_utf8
+        ]
+        self._lib.zapd_byte_propose.restype = c_u64
+
         self._lib.blood_last_trap_code.argtypes = []
         self._lib.blood_last_trap_code.restype = ctypes.c_int32
 
@@ -206,6 +214,16 @@ class ZapDNative:
         val = int(self._lib.zapd_entropy_milli(arr, len(probs_milli)))
         self._check_trap()
         return val
+
+    def byte_propose(self, corpus: str, recent: str, *, max_bytes: int = 64) -> str:
+        cb = corpus.encode("utf-8")
+        rb = recent.encode("utf-8")
+        c_arr = (ctypes.c_uint8 * len(cb)).from_buffer_copy(cb) if cb else None
+        r_arr = (ctypes.c_uint8 * len(rb)).from_buffer_copy(rb) if rb else None
+        out = (ctypes.c_uint8 * max_bytes)()
+        n = int(self._lib.zapd_byte_propose(c_arr, len(cb), r_arr, len(rb), max_bytes, out, max_bytes))
+        self._check_trap()
+        return bytes(out[:n]).decode("utf-8")
 
     def controller_step(
         self,
@@ -331,6 +349,16 @@ class ZapDNative:
         val = int(self._lib.zapd_entropy_milli(arr, len(probs_milli)))
         self._check_trap()
         return val
+
+    def byte_propose(self, corpus: str, recent: str, *, max_bytes: int = 64) -> str:
+        cb = corpus.encode("utf-8")
+        rb = recent.encode("utf-8")
+        c_arr = (ctypes.c_uint8 * len(cb)).from_buffer_copy(cb) if cb else None
+        r_arr = (ctypes.c_uint8 * len(rb)).from_buffer_copy(rb) if rb else None
+        out = (ctypes.c_uint8 * max_bytes)()
+        n = int(self._lib.zapd_byte_propose(c_arr, len(cb), r_arr, len(rb), max_bytes, out, max_bytes))
+        self._check_trap()
+        return bytes(out[:n]).decode("utf-8")
 
 
 def run_demo_and_cross_check() -> None:

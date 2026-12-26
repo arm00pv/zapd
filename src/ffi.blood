@@ -310,3 +310,31 @@ pub fn zapd_verify_tree(
 pub fn zapd_entropy_milli(probs_milli: [u32]) -> u64 {
     zapd.controller.entropy_milli_from_probs(probs_milli)
 }
+
+/// Cross-tokenizer UTF-8 byte-level draft proposal (Mode 3 Foundation).
+/// Proposes a valid UTF-8-aligned byte continuation from `corpus_utf8` matching the suffix of
+/// `recent_utf8` without depending on any model's BPE vocabulary or token IDs!
+/// Writes proposed UTF-8 bytes into `out_utf8` and returns the byte count written (0 if no match).
+@export("zapd_byte_propose")
+pub fn zapd_byte_propose(
+    corpus_utf8: [u8],
+    recent_utf8: [u8],
+    max_bytes: u64,
+    mut out_utf8: [u8],
+) -> u64 {
+    if max_bytes == 0 || out_utf8.len() == 0 {
+        return 0
+    }
+    let sam = zapd.byte_align.ByteSuffixAutomaton.new()
+    sam.extend_bytes(corpus_utf8)
+    sam.extend_bytes(recent_utf8)
+    let query: [u8] = if !recent_utf8.is_empty() { recent_utf8 } else { corpus_utf8 }
+    let cap = std.num.min(max_bytes, out_utf8.len())
+    let Some(cand) = sam.propose_bytes(query, cap) else { return 0 }
+    let src = std.bytes.of_str(cand.text)
+    let n = std.num.min(src.len(), out_utf8.len())
+    for i in 0..n {
+        out_utf8[i] = src[i]
+    }
+    n
+}
