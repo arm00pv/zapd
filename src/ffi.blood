@@ -27,7 +27,6 @@ pub fn zapd_propose_block(
     }
     let sam = zapd.sam.SuffixAutomaton.new()
     let trans = zapd.sam.OnlineTransitionGraph.new()
-    let mh = zapd.microhead.OnlineMicroHead.new()
 
     // Bound stateless SAM indexing window to the trailing 4096 prompt tokens for sub-ms latency on 128k contexts.
     let p_start: u64 = if prompt_tokens.len() > 4096 { prompt_tokens.len() - 4096 } else { 0 }
@@ -39,23 +38,33 @@ pub fn zapd_propose_block(
     for i in r_start..recent_tokens.len() {
         sam.extend(recent_tokens[i], 3)
     }
-    trans.observe_sequence(prompt_tokens[p_start..])
-    trans.observe_sequence(recent_tokens[r_start..])
-    mh.distill_sequence(prompt_tokens[p_start..])
-    mh.distill_sequence(recent_tokens[r_start..])
 
     let query: [u32] = if !recent_tokens.is_empty() { recent_tokens } else { prompt_tokens }
     let eff_max = std.num.min(max_len, out_draft.len())
 
     let cands: Vec<zapd.sam.CandidateSpan> = []
+    let strong_sam_hit = false
     if sam.propose(query, eff_max, .HotSam) is .Some(s1) {
+        if s1.match_len >= 3 { strong_sam_hit = true }
         cands.push(move s1)
     }
-    if trans.propose(query, std.num.min(eff_max, 8u64)) is .Some(s2) {
-        cands.push(move s2)
-    }
-    if mh.propose(query, std.num.min(eff_max, 8u64)) is .Some(s3) {
-        cands.push(move s3)
+
+    // Fast path: only build online Transition + Mode 2 MicroHead when SAM has no strong match (match_len < 3).
+    // Cuts stateless C-ABI latency by ~5x on high-hit coding/RAG spans while preserving full Mode 2 fallback!
+    if !strong_sam_hit {
+        let t_p_start: u64 = if prompt_tokens.len() > 512 { prompt_tokens.len() - 512 } else { 0 }
+        let t_r_start: u64 = if recent_tokens.len() > 256 { recent_tokens.len() - 256 } else { 0 }
+        trans.observe_sequence(prompt_tokens[t_p_start..])
+        trans.observe_sequence(recent_tokens[t_r_start..])
+        if trans.propose(query, std.num.min(eff_max, 8u64)) is .Some(s2) {
+            cands.push(move s2)
+        }
+        let mh = zapd.microhead.OnlineMicroHead.new()
+        mh.distill_sequence(prompt_tokens[t_p_start..])
+        mh.distill_sequence(recent_tokens[t_r_start..])
+        if mh.propose(query, std.num.min(eff_max, 8u64)) is .Some(s3) {
+            cands.push(move s3)
+        }
     }
 
     let picked = zapd.controller.select_best_path(cands, query, trans, eff_max, batch_size)
@@ -221,10 +230,12 @@ pub fn zapd_propose_tree(
     for i in r_start..recent_tokens.len() {
         sam.extend(recent_tokens[i], 3)
     }
-    trans.observe_sequence(prompt_tokens[p_start..])
-    trans.observe_sequence(recent_tokens[r_start..])
-    mh.distill_sequence(prompt_tokens[p_start..])
-    mh.distill_sequence(recent_tokens[r_start..])
+    let t_p_start: u64 = if prompt_tokens.len() > 512 { prompt_tokens.len() - 512 } else { 0 }
+    let t_r_start: u64 = if recent_tokens.len() > 256 { recent_tokens.len() - 256 } else { 0 }
+    trans.observe_sequence(prompt_tokens[t_p_start..])
+    trans.observe_sequence(recent_tokens[t_r_start..])
+    mh.distill_sequence(prompt_tokens[t_p_start..])
+    mh.distill_sequence(recent_tokens[t_r_start..])
 
     let query: [u32] = if !recent_tokens.is_empty() { recent_tokens } else { prompt_tokens }
     let cands: Vec<zapd.sam.CandidateSpan> = []

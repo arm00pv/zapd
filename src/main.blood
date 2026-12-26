@@ -21,7 +21,7 @@ priv fn fmt_x100(val: u64) -> str {
 }
 
 priv fn run_bench() needs { std.sys.Stdio } fails { std.sys.IoError, zapd.ir.IrError } {
-    print_line("ZapD v0.3.0 (Blood Native) -- Universal Block-Parallel Decoder + ctxir 5-Strata IR")?
+    print_line("ZapD v0.4.0 (Blood Native) -- Universal Block-Parallel Decoder + ctxir 5-Strata IR")?
     print_line("==================================================================================")?
 
     // Build a realistic multi-turn coding + MCP tool-call ContextFrame using ctxir's 5 Cache Strata.
@@ -111,7 +111,13 @@ pub fn main() -> u8 {
         let cmd: str = if args.len() > 0 { args[0] } else { "bench" }
         let res = try {
             if cmd == "version" || cmd == "--version" {
-                print_line("zapd 0.3.0 (Blood native universal block-parallel speculative decoder + ctxir IR)")?
+                print_line("zapd 0.4.0 (Blood native universal block-parallel speculative decoder + ctxir IR)")?
+            } else if cmd == "stdio" {
+                let batch_size: u64 = 1
+                if args.len() > 2 && args[1] == "--batch-size" {
+                    batch_size = std.num.parse_u64(args[2]) ?? 1
+                }
+                zapd.stdio_worker.run_stdio_worker(batch_size)?
             } else if cmd == "serve" {
                 let port: u16 = 8790
                 let batch_size: u64 = 1

@@ -1,6 +1,6 @@
 Package {
     name: "zapd"
-    version: "0.3.0"
+    version: "0.4.0"
     entry: "zapd.cli.main"
     ffi: Ffi { symbols: ["zapd_*"] }
     test_deps: [

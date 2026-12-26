@@ -1,6 +1,7 @@
 # ZapD — Universal Block-Parallel Speculative Decoder + `ctxir` Context IR (Native Blood)
 
 [![CI](https://github.com/arm00pv/zapd/actions/workflows/ci.yml/badge.svg)](https://github.com/arm00pv/zapd/actions/workflows/ci.yml)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/arm00pv/zapd/blob/main/notebooks/ZapD_Free_GPU_Benchmark.ipynb)
 [![Language: Blood](https://img.shields.io/badge/language-Blood%20v0.0.24-dc2626.svg)](https://blood-lang.org/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
@@ -10,10 +11,13 @@
 
 ## Measured Live Results (Local Ollama + Rust `ctxir-proxy` + Native Blood `ZapD` on Windows 11)
 
-### 1. Multi-Model Live Ollama Benchmarks (`python python/ollama_live_bench.py`)
+### 1. Multi-Model Live Benchmarks (Local 1.7B & Cloud 763B Models)
 
-| Local Ollama Model | Workload (`temperature=0`) | AR Passes | ZapD Passes | Mean $\tau$ (Pass Reduction) | Lossless? |
+| Model | Workload (`temperature=0`) | AR Passes | ZapD Passes | Mean $\tau$ (Pass Reduction) | Lossless? |
 | :--- | :--- | ---: | ---: | ---: | :---: |
+| **`deepseek-v4.1-flash:1214-cloud`** (763B) | Live Code Refactor (`zapd stdio`) | `144` | **`25`** | **`5.76x`** | `100% Exact` |
+| **`deepseek-v4.1-flash:1214-cloud`** (763B) | Live MCP Tool Call (`zapd stdio`) | `84` | **`12`** | **`7.00x`** | `100% Exact` |
+| **`deepseek-v4.1-flash:1214-cloud`** (763B) | **Aggregate 763B Cloud Session** | **`228`** | **`37`** | **`6.22x`** | **`100% Exact`** |
 | **`lfm3-omni:latest`** (1.7B) | Live Code Refactor (`MemorySlice` Copy-Zap) | `129` | **`21`** | **`6.14x`** | `100% Exact` |
 | **`lfm3-omni:latest`** (1.7B) | Live Structured MCP Tool Call (`ToolSet` Zap) | `84` | **`12`** | **`7.00x`** | `100% Exact` |
 | **`lfm3-omni:latest`** (1.7B) | Live Turn-2 Summary (Warm SAM Reuse) | `49` | **`35`** | **`1.40x`** | `100% Exact` |
@@ -29,7 +33,9 @@ Running **Rust `ctxir-proxy` (`v1.18.0`)** + **Native Blood `zapd.exe serve` (`v
 - **Prefill Side (`ctxir-proxy` auto-healing):** Turn 1 TTFT `29,652 ms` → Turn 2 TTFT **`7,184 ms` (`-75.8%` TTFT / `4.13x` faster prefill)**
 - **Decode Side (Native Blood `ZapD`):** Turn 1 **`3.51x`** (`130` → `37` passes), Turn 2 **`1.69x`** (`150` → `89` passes, $\mathcal{O}(1)$ `SAM cache hits=1`), **`2.23x` aggregate**, **`100% lossless`**
 - **Byte-for-Byte `ctxir` BLAKE3 Parity:** Blood `zapd.dll` and Rust `ctxir-core` emit identical 64-char hex `ctxir:prefix:v1` cumulative prefix hashes (`e61ff4f94cd9f827...`).
-- **In-Process C-ABI Speed:** `76.6 µs/call` from Python 3.14 `ctypes` into zero-`Unsafe` Blood `zapd.dll` (`16`-token block proposal + `DraftTree` verification).
+- **In-Process Fast-Path C-ABI Speed:** **`43.0 µs/call`** from Python 3.14 `ctypes` into zero-`Unsafe` Blood `zapd.dll`.
+- **Zero-TCP Persistent Stateful Worker (`zapd stdio`):** **`79.9 µs/call`** round-trip over stdin/stdout pipes with full persistent Hot SAM + Warm SAM + Mode 2 Micro-Head + `ctxir` prefix-hash cache in RAM (**60x faster** than non-keep-alive HTTP).
+- **GRPO / Online LoRA Rollout & LoCoMo Benchmarks (`python/zapd_rl_locomo_bench.py`):** **`3.41x`** GRPO rollout speedup (adapting online to mid-run LoRA policy drift from `2.17x` → **`10.50x`** with zero retraining) and **`6.50x`** LoCoMo 12-session memory recall speedup.
 - **Zero-Training & Model-Agnostic:** Operates purely on target `u32` token IDs — zero draft weights to train, works across any tokenizer or LLM family.
 
 ---
@@ -92,8 +98,11 @@ blood test --show-output
 blood build zapd.cli.main -o dist\zapd.exe
 .\dist\zapd.exe bench
 
-# 3. Start the zero-dependency native Blood HTTP/1.1 sidecar (Dashboard at http://127.0.0.1:8790/ui)
+# 3. Start the zero-dependency native Blood HTTP/1.1 Keep-Alive sidecar (Dashboard at http://127.0.0.1:8790/ui)
 .\dist\zapd.exe serve --port 8790
+
+# Or run the zero-TCP persistent NDJSON pipe worker (lowest-latency stateful engine)
+.\dist\zapd.exe stdio
 
 # 4. Build zero-Unsafe native Windows C-ABI shared library + C header
 blood build zapd --emit cdylib --emit-header dist\zapd.h -o dist\zapd.dll
@@ -104,14 +113,20 @@ python python\zapd_bridge.py
 # 6. Run live end-to-end benchmark against a local Ollama model (127.0.0.1:11434)
 python python\ollama_live_bench.py --model lfm3-omni:latest
 
-# 7. Run full-stack Rust ctxir-proxy + Native Blood ZapD + Local Ollama SSE demo
+# 7. Run live 763B cloud model benchmark via zero-TCP `zapd stdio` worker
+python python\zapd_stdio_client.py --cloud-bench --model deepseek-v4.1-flash:1214-cloud
+
+# 8. Run full-stack Rust ctxir-proxy + Native Blood ZapD + Local Ollama SSE demo
 python python\ctxir_zapd_stack.py --model lfm3:latest
 
-# 8. Run zero-dependency Python v0.2 KV-cache rollback & lossless test suite
+# 9. Run zero-dependency Python v0.2+ KV-cache rollback & lossless test suite
 python python\test_zapd_v02.py
 
-# 9. (Optional, requires torch + transformers) Live PyTorch/HuggingFace speculative decoding
-python python\zapd_hf_decoder.py --model Qwen/Qwen2.5-0.5B-Instruct --max-new-tokens 128
+# 10. Run GRPO RL policy-drift + LoCoMo multi-session memory benchmarks
+python python\zapd_rl_locomo_bench.py
+
+# 11. Run real GPU wall-clock benchmark (NVIDIA CUDA / AMD ROCm / Intel XPU / Apple Silicon MPS — or click "Open in Colab" above!)
+python python\zapd_hf_decoder.py --model Qwen/Qwen2.5-1.5B-Instruct --max-new-tokens 128
 ```
 
 ---

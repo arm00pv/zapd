@@ -29,6 +29,7 @@ jobs:
           blood build zapd --emit cdylib --emit-header dist/zapd.h -o dist/libzapd.so
           python3 python/zapd_bridge.py
           python3 python/test_zapd_v02.py
+          python3 python/zapd_stdio_client.py
 
   blood-macos:
     name: Blood Native (macOS arm64)
@@ -53,6 +54,7 @@ jobs:
           blood build zapd --emit cdylib --emit-header dist/zapd.h -o dist/libzapd.dylib
           python3 python/zapd_bridge.py
           python3 python/test_zapd_v02.py
+          python3 python/zapd_stdio_client.py
 
   blood-windows:
     name: Blood Native (Windows x86-64)
@@ -80,3 +82,4 @@ jobs:
           blood build zapd --emit cdylib --emit-header dist\zapd.h -o dist\zapd.dll
           python python\zapd_bridge.py
           python python\test_zapd_v02.py
+          python python\zapd_stdio_client.py
