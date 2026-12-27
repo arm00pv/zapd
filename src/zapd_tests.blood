@@ -723,6 +723,17 @@ test "proxy: heal_openai_chat_request locks prefix hash and inject_diagnostic_he
     assert parsed_cage is .Some(cg) && cg.redaction_count == 1 && cg.prompt_injection_detected
     let parsed_cfg = zapd.vaultir_client.parse_cagemcp_config("http://127.0.0.1:8793")
     assert parsed_cfg is .Some(cc) && cc.port == 8793
+
+    let bt_inj = zapd.proxy.inject_bloodtok_headers(cage_inj.view_of(), 240, 512)
+    let bt_str = bt_inj.to_str() ?? ""
+    assert bt_str.contains("X-ZapD-BloodTok-Tokens: 240")
+    assert bt_str.contains("X-ZapD-BloodTok-Budget: 512")
+
+    let parsed_bt = zapd.vaultir_client.parse_bloodtok_truncate_response("{\"text\":\"trimmed\",\"token_count\":42,\"max_tokens\":64}")
+    assert parsed_bt is .Some(bt) && bt.token_count == 42 && bt.max_tokens == 64
+    let parsed_bt_cfg = zapd.vaultir_client.parse_bloodtok_config("http://127.0.0.1:8794", 256)
+    assert parsed_bt_cfg is .Some(bc) && bc.port == 8794 && bc.max_tokens == 256
+    assert zapd.proxy.render_stack_control_room_html().contains("BloodStack")
 }
 
 test "verify: property proof of heal_openai_chat_request locking prefix hash and emitting valid JSON" {
