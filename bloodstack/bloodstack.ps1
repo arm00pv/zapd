@@ -42,7 +42,7 @@ if ($Action -eq "pull-models") {
     New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
     $baseUrl = "https://github.com/arm00pv/pulsenet/releases/download/models-v2.1"
     $files = @(
-        "pulse_embed_v2_2_beir_768d.pnet",
+        "pulse_embed_v2_3_beir_768d.pnet",
         "pulse_embed_v2_8k.btok",
         "pulse_code_25M_v2.pnet",
         "pulse_code_2k.btok"
@@ -150,7 +150,7 @@ if ($Action -eq "up") {
             Start-Process -WindowStyle Hidden -FilePath "$BinDir\pulsenet.exe" -ArgumentList @("serve", "--port", "8795")
         }
     }
-    $embModel = if (Test-Path "$DataDir\pulse_embed_v2_2_beir_768d.pnet") { "$DataDir\pulse_embed_v2_2_beir_768d.pnet" } elseif (Test-Path "$DataDir\pulse_embed_v2_1_beir_768d.pnet") { "$DataDir\pulse_embed_v2_1_beir_768d.pnet" } elseif (Test-Path "$DataDir\pulse_embed_v2_beir_768d.pnet") { "$DataDir\pulse_embed_v2_beir_768d.pnet" } else { "$DataDir\pulse_embed_14M_768d.pnet" }
+    $embModel = if (Test-Path "$DataDir\pulse_embed_v2_3_beir_768d.pnet") { "$DataDir\pulse_embed_v2_3_beir_768d.pnet" } elseif (Test-Path "$DataDir\pulse_embed_v2_2_beir_768d.pnet") { "$DataDir\pulse_embed_v2_2_beir_768d.pnet" } elseif (Test-Path "$DataDir\pulse_embed_v2_1_beir_768d.pnet") { "$DataDir\pulse_embed_v2_1_beir_768d.pnet" } else { "$DataDir\pulse_embed_14M_768d.pnet" }
     $embTok = if (Test-Path "$DataDir\pulse_embed_v2_8k.btok") { "$DataDir\pulse_embed_v2_8k.btok" } else { "$DataDir\pulse_code_2k.btok" }
     if (-not (Test-PortHealth 8796) -and (Test-Path $embModel)) {
         Start-Process -WindowStyle Hidden -FilePath "$BinDir\pulsenet.exe" -ArgumentList @("serve", "--port", "8796", "--model", $embModel, "--tokenizer", $embTok)
