@@ -5,6 +5,9 @@
 [![Language: Blood](https://img.shields.io/badge/language-Blood%20v0.0.24-dc2626.svg)](https://blood-lang.org/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
+> **Part of [BloodStack v1.0.0](bloodstack/README.md) — The 5-Pillar Native Blood AI Infrastructure Backbone:**
+> **[ZapD](https://github.com/arm00pv/zapd)** (Speculative Proxy + `ctxir`) • **[VaultIR](https://github.com/arm00pv/vaultir)** (Score-Calibrated Hybrid Graph-RAG) • **[CageMCP](https://github.com/arm00pv/cagemcp)** (Capability Firewall + `.b3log`) • **[BloodTok](https://github.com/arm00pv/bloodtok)** (Byte-Level BPE) • **[PulseNet](https://github.com/arm00pv/pulsenet)** (`Bi-Pulse` / 1.58-bit `Tri-LDS` `0` KV-Cache Models). Boot all 5 pillars in 60 seconds with `bloodstack/bloodstack.ps1` or `bloodstack/bloodstack.sh`!
+
 **ZapD** ("Zapping Decoder") is a **universal, training-agnostic, 100% lossless block-parallel speculative decoder** built natively in **[Blood](https://blood-lang.org/)** (`v0.0.24+`) on Windows, Linux, and macOS — fused directly with the **[`ctxir`](https://github.com/arm00pv/ctxir) 5-Strata Context IR** (`PinnedPrefix` → `ToolSet` → `MemorySlice` → `Turn` → `Ephemeral`).
 
 ---
