@@ -78,7 +78,7 @@ if ($Action -eq "up") {
         }
     }
     if (-not (Test-PortHealth 8796)) {
-        $embModel = if (Test-Path "$DataDir\pulse_embed_v2_beir_768d.pnet") { "$DataDir\pulse_embed_v2_beir_768d.pnet" } elseif (Test-Path "$DataDir\pulse_embed_v1_1_beir_768d.pnet") { "$DataDir\pulse_embed_v1_1_beir_768d.pnet" } else { "$DataDir\pulse_embed_14M_768d.pnet" }
+        $embModel = if (Test-Path "$DataDir\pulse_embed_v2_1_beir_768d.pnet") { "$DataDir\pulse_embed_v2_1_beir_768d.pnet" } elseif (Test-Path "$DataDir\pulse_embed_v2_beir_768d.pnet") { "$DataDir\pulse_embed_v2_beir_768d.pnet" } elseif (Test-Path "$DataDir\pulse_embed_v1_1_beir_768d.pnet") { "$DataDir\pulse_embed_v1_1_beir_768d.pnet" } else { "$DataDir\pulse_embed_14M_768d.pnet" }
         $embTok = if (Test-Path "$DataDir\pulse_embed_v2_8k.btok") { "$DataDir\pulse_embed_v2_8k.btok" } elseif (Test-Path "$DataDir\pulse_embed_beir_4k.btok") { "$DataDir\pulse_embed_beir_4k.btok" } else { "$DataDir\pulse_code_2k.btok" }
         if (Test-Path $embModel) {
             Start-Process -WindowStyle Hidden -FilePath "$BinDir\pulsenet.exe" -ArgumentList @("serve", "--port", "8796", "--model", $embModel, "--tokenizer", $embTok)
