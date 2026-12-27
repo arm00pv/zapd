@@ -170,13 +170,13 @@ pub fn main() -> u8 {
         let as_json = has_flag(args, "--json")
         let res = try {
             if cmd == "help" || cmd == "--help" || cmd == "-h" {
-                print_line("ZapD v1.5.0 — Universal Block-Parallel Speculative Decoder + ctxir Context IR (Native Blood)")?
+                print_line("ZapD v1.5.2 — Universal Block-Parallel Speculative Decoder + ctxir Context IR (Native Blood)")?
                 print_line("")?
                 print_line("Usage: zapd <command> [options]")?
                 print_line("")?
                 print_line("Commands:")?
                 print_line("  bench   [--json]                                       Run offline lossless ctxir + ZapD benchmark")?
-                print_line("  proxy   [--port 8791] [--upstream URL] [--vaultir URL] Start auto-healing proxy + VaultIR auto-RAG + /ui")?
+                print_line("  proxy   [--port 8791] [--upstream URL] [--vaultir URL] [--cagemcp URL] Auto-healing proxy + guarded RAG")?
                 print_line("  serve   [--port 8790] [--batch-size 1] [--snapshot F]  Start HTTP/1.1 Keep-Alive ZapD sidecar + /ui")?
                 print_line("  stdio   [--batch-size 1]                               Start zero-TCP persistent NDJSON worker")?
                 print_line("  inspect <model.gguf> [--batch-size 1] [--json]         Inspect GGUF v2/v3 header & calibrate roofline")?
@@ -186,13 +186,14 @@ pub fn main() -> u8 {
                 print_line("  hash    [text]                                         Compute ctxir:prefix:v1 BLAKE3 prefix hash")?
                 print_line("  version                                                Print version info")?
             } else if cmd == "version" || cmd == "--version" {
-                print_line("zapd 1.5.0 (Blood native universal block-parallel speculative decoder + ctxir IR + auto-healing proxy)")?
+                print_line("zapd 1.5.2 (Blood native universal block-parallel speculative decoder + ctxir IR + guarded auto-RAG proxy)")?
             } else if cmd == "proxy" {
                 let port: u16 = 8791
                 let batch_size: u64 = 1
                 let upstreams: Vec<str> = []
                 let snapshot_path: Option<str> = .None
                 let vaultir_url: Option<str> = .None
+                let cagemcp_url: Option<str> = .None
                 let rag_top_k: u64 = 3
                 let rag_scope: Option<str> = .None
                 let i: u64 = 1
@@ -212,6 +213,9 @@ pub fn main() -> u8 {
                     } else if args[i] == "--vaultir" && i + 1 < args.len() {
                         vaultir_url = .Some(args[i + 1].clone())
                         i += 2
+                    } else if args[i] == "--cagemcp" && i + 1 < args.len() {
+                        cagemcp_url = .Some(args[i + 1].clone())
+                        i += 2
                     } else if args[i] == "--rag-top-k" && i + 1 < args.len() {
                         rag_top_k = std.num.parse_u64(args[i + 1]) ?? 3
                         i += 2
@@ -229,7 +233,11 @@ pub fn main() -> u8 {
                     .Some(u) => zapd.vaultir_client.parse_vaultir_config(u, rag_top_k, rag_scope)
                     .None => .None
                 }
-                zapd.proxy.serve_proxy(port, upstreams, batch_size, snapshot_path, vaultir_cfg)?
+                let cagemcp_cfg: Option<zapd.vaultir_client.CageMcpConfig> = match cagemcp_url {
+                    .Some(u) => zapd.vaultir_client.parse_cagemcp_config(u)
+                    .None => .None
+                }
+                zapd.proxy.serve_proxy(port, upstreams, batch_size, snapshot_path, vaultir_cfg, cagemcp_cfg)?
             } else if cmd == "compile" {
                 let provider_str = if args.len() > 1 { args[1].clone() } else { "openai" }
                 let model = "gpt-5"

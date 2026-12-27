@@ -165,3 +165,119 @@ pub fn query_vaultir(cfg: VaultIrConfig, query_text: str) -> Option<RagInjection
     let bv: view str = full[(sep + 4)..full.len()]
     parse_vaultir_search_response(bv.to_owned())
 }
+
+@derive(Eq, Show)
+pub struct CageMcpConfig {
+    pub raw_url: str
+    pub host: str
+    pub ip: std.sys.Ipv4Addr
+    pub port: u16
+}
+
+@derive(Eq, Show)
+pub struct CageGuardResult {
+    pub sanitized_text: str
+    pub redaction_count: u64
+    pub prompt_injection_detected: bool
+}
+
+/// Parse a CageMCP firewall URL (e.g. `http://127.0.0.1:8793`) into a `CageMcpConfig`.
+pub fn parse_cagemcp_config(raw_url: str) -> Option<CageMcpConfig> {
+    let Some(ep) = zapd.proxy.parse_upstream(raw_url) else { return .None }
+    .Some(CageMcpConfig {
+        raw_url: ep.raw_url
+        host: ep.host
+        ip: ep.ip
+        port: ep.port
+    })
+}
+
+/// Parse CageMCP's `POST /v1/redact` JSON response.
+pub fn parse_cagemcp_redact_response(body_json: str) -> Option<CageGuardResult> {
+    let cur = std.json.Cursor.new(body_json)
+    let res: Option<CageGuardResult> = try {
+        let sanitized_text = cur.str_or("redacted_text", "")?
+        let redaction_count = cur.u64_or("redaction_count", 0)?
+        let prompt_injection_detected = cur.bool_or("prompt_injection_detected", false)?
+        .Some(CageGuardResult {
+            sanitized_text
+            redaction_count
+            prompt_injection_detected
+        })
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    res
+}
+
+/// Route retrieved VaultIR RAG context through a live `cagemcp serve` firewall (`/v1/redact`)
+/// before injecting into the LLM prompt — redacting leaked secrets and flagging prompt injections!
+pub fn guard_rag_with_cagemcp(cfg: CageMcpConfig, rag_text: str) -> Option<CageGuardResult> needs { std.sys.Net } {
+    if rag_text.trim().is_empty() { return .None }
+    let addr = std.sys.SocketAddr.V4 { ip: cfg.ip, port: cfg.port }
+    let fd = match try std.sys.Net.connect(addr, .None) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let body = std.bytes.Bytes.with_capacity(rag_text.len() + 32)
+    body.push_str("{\"text\":")
+    zapd.ir.push_json_str(mut body, rag_text)
+    body.push_byte('}')
+
+    let req = std.bytes.Bytes.with_capacity(body.len() + 192)
+    req.push_str("POST /v1/redact HTTP/1.1\r\nHost: ")
+    req.push_str(cfg.host)
+    req.push_byte(':')
+    req.push_u64(cfg.port.to_u64())
+    req.push_str("\r\nContent-Type: application/json\r\nContent-Length: ")
+    req.push_u64(body.len())
+    req.push_str("\r\nConnection: close\r\n\r\n")
+    req.push_bytes(body.view_of())
+
+    std.sys.Net.send(fd, req) catch {
+        std.sys.IoError { .. } => return .None
+    }
+
+    let raw = std.bytes.Bytes.with_capacity(8192)
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    let hdr_end: u64 = std.u64.MAX
+    let content_len: u64 = std.u64.MAX
+    for _i in 0..128 {
+        chunk.clear()
+        let n = std.sys.Net.recv(fd, mut chunk) catch {
+            std.sys.IoError { .. } => break
+        }
+        if n == 0 { break }
+        raw.push_bytes(chunk.view_of())
+        if hdr_end == std.u64.MAX {
+            let cur_s = raw.to_str() ?? ""
+            if (try cur_s.find("\r\n\r\n")).ok() is .Some(sep) {
+                hdr_end = sep + 4
+                let hv: view str = cur_s[0..sep]
+                let lines = hv.to_owned().lines()
+                for li in 1..lines.len() {
+                    let ln = lines[li].trim()
+                    if ln.starts_with("Content-Length:") || ln.starts_with("content-length:") {
+                        let parts = ln.split(":")
+                        if parts.len() >= 2 {
+                            content_len = std.num.parse_u64(parts[1].trim()) ?? std.u64.MAX
+                        }
+                    }
+                }
+            }
+        }
+        if hdr_end != std.u64.MAX && content_len != std.u64.MAX && raw.len() >= hdr_end + content_len {
+            break
+        }
+        if raw.len() > 1_048_576 { break }
+    }
+    let full = raw.to_str() ?? ""
+    if !full.starts_with("HTTP/1.1 200") && !full.starts_with("HTTP/1.0 200") {
+        return .None
+    }
+    let Some(sep) = (try full.find("\r\n\r\n")).ok() else { return .None }
+    let bv: view str = full[(sep + 4)..full.len()]
+    parse_cagemcp_redact_response(bv.to_owned())
+}

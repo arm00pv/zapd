@@ -711,6 +711,18 @@ test "proxy: heal_openai_chat_request locks prefix hash and inject_diagnostic_he
     assert inj_str.contains("X-ZapD-Healed-Lines: 2")
     assert inj_str.contains("X-ZapD-RAG-Hits: 3")
     assert inj_str.contains("\r\n\r\n{\"ok\":true}")
+
+    let cage_inj = zapd.proxy.inject_cagemcp_headers(injected.view_of(), 2, true)
+    let cage_str = cage_inj.to_str() ?? ""
+    assert cage_str.contains("X-ZapD-CageMCP-Redactions: 2")
+    assert cage_str.contains("X-ZapD-CageMCP-Injection: true")
+
+    let parsed_cage = zapd.vaultir_client.parse_cagemcp_redact_response(
+        "{\"redacted_text\":\"clean [REDACTED:API_KEY_SK]\",\"redaction_count\":1,\"prompt_injection_detected\":true}",
+    )
+    assert parsed_cage is .Some(cg) && cg.redaction_count == 1 && cg.prompt_injection_detected
+    let parsed_cfg = zapd.vaultir_client.parse_cagemcp_config("http://127.0.0.1:8793")
+    assert parsed_cfg is .Some(cc) && cc.port == 8793
 }
 
 test "verify: property proof of heal_openai_chat_request locking prefix hash and emitting valid JSON" {
