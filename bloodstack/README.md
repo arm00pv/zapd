@@ -49,9 +49,10 @@ flowchart LR
 | `nomic-embed-text` (137M Transformer Teacher) | 274.0 MiB | 61.61 (`76.3%`) | 59.29 / — | 32.97 (`15.4%`) |
 | `VaultIR` Okapi BM25 Only | 0 MiB | 50.15 (`63.1%`) | — | 26.90 (`12.6%`) |
 | `Pulse-Embed-v2.3` Dense (EMA, 2L, 1.58-bit `Tri-LDS`) | **21.82 MiB** | **58.21 (`66.2%`)** | **57.06 / 55.32** *(beats BM25 even at 128-D!)* | **23.50 (`10.6%`)** (`256D=23.48`) |
+| `Bi-Pulse-v3` Dense (Weight-Tied `--bidir`, experimental) | 21.82 MiB | 48.97 (`57.3%`) | 47.32 / 46.08 | 21.09 (`9.1%`) (`256D=21.18`) |
 | **Pure-Blood Hybrid (`VaultIR v0.5` + `Pulse-Embed-v2.3`)** | **21.82 MiB** | **58.39 (`71.9%`)** | **94.8% of 137M teacher** | **29.73 (`13.8%`)** *(90.2% of 137M teacher)* |
 
-*(All `.pnet v3` checkpoints are bit-exact to 6–7 decimal places across **AMD RX 9060 XT**, **Windows x86-64**, and **Raspberry Pi 4 ARM64 NEON**!)*
+*(Controlled ablation: weight-tied `--bidir` dual-pass is order-reversal invariant and trailed unidirectional EMA `v2.3` on causal SciFact claims (`48.97` vs `58.21` Dense; `57.91` vs `58.39` Hybrid), so **`Pulse-Embed-v2.3`** remains the default production flagship. All `.pnet v3` checkpoints are bit-exact to 6–7 decimal places across **AMD RX 9060 XT**, **Windows x86-64**, and **Raspberry Pi 4 ARM64 NEON**!)*
 
 ### Real-Codebase IDE Retrieval Benchmark (5 BloodStack Repos, 66 Real Files, 36 Developer Queries)
 
