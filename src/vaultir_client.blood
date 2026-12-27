@@ -399,3 +399,122 @@ pub fn enforce_rag_budget_with_bloodtok(
     let bv: view str = full[(sep + 4)..full.len()]
     parse_bloodtok_truncate_response(bv.to_owned())
 }
+
+@derive(Eq, Show)
+pub struct PulseNetConfig {
+    pub raw_url: str
+    pub host: str
+    pub ip: std.sys.Ipv4Addr
+    pub port: u16
+    pub draft_k: u64 = 8
+}
+
+@derive(Eq, Show)
+pub struct PulseDraftResult {
+    pub model: str
+    pub token_count: u64
+    pub draft_text: str
+}
+
+/// Parse a PulseNet neural drafter URL (e.g. `http://127.0.0.1:8795`) into a `PulseNetConfig`.
+pub fn parse_pulsenet_config(raw_url: str, draft_k: u64) -> Option<PulseNetConfig> {
+    let Some(ep) = zapd.proxy.parse_upstream(raw_url) else { return .None }
+    .Some(PulseNetConfig {
+        raw_url: ep.raw_url
+        host: ep.host
+        ip: ep.ip
+        port: ep.port
+        draft_k: std.num.min(32u64, std.num.max(1u64, draft_k))
+    })
+}
+
+/// Parse PulseNet's `POST /v1/draft` JSON response.
+pub fn parse_pulsenet_draft_response(body_json: str) -> Option<PulseDraftResult> {
+    let cur = std.json.Cursor.new(body_json)
+    let res: Option<PulseDraftResult> = try {
+        let model = cur.str_or("model", "pulsenet-1.58bit")?
+        let draft_text = cur.str_or("draft_text", "")?
+        let count: u64 = 0
+        if cur.opt_field("draft_tokens")? is .Some(arr) {
+            let iter = arr
+            while iter.next_elem()? is .Some(_) { count += 1 }
+        }
+        .Some(PulseDraftResult { model, token_count: count, draft_text })
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    res
+}
+
+/// Request Mode 2.5 speculative draft proposals from a live `pulsenet serve` instance (`POST /v1/draft`).
+pub fn draft_with_pulsenet(cfg: PulseNetConfig, prompt_text: str) -> Option<PulseDraftResult> needs { std.sys.Net } {
+    if prompt_text.trim().is_empty() { return .None }
+    let addr = std.sys.SocketAddr.V4 { ip: cfg.ip, port: cfg.port }
+    let fd = match try std.sys.Net.connect(addr, .None) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let body = std.bytes.Bytes.with_capacity(prompt_text.len() + 64)
+    body.push_str("{\"prompt\":")
+    zapd.ir.push_json_str(mut body, prompt_text)
+    body.push_str(",\"k\":")
+    body.push_u64(cfg.draft_k)
+    body.push_str(",\"ternary\":true}")
+
+    let req = std.bytes.Bytes.with_capacity(body.len() + 192)
+    req.push_str("POST /v1/draft HTTP/1.1\r\nHost: ")
+    req.push_str(cfg.host)
+    req.push_byte(':')
+    req.push_u64(cfg.port.to_u64())
+    req.push_str("\r\nContent-Type: application/json\r\nContent-Length: ")
+    req.push_u64(body.len())
+    req.push_str("\r\nConnection: close\r\n\r\n")
+    req.push_bytes(body.view_of())
+
+    std.sys.Net.send(fd, req) catch {
+        std.sys.IoError { .. } => return .None
+    }
+
+    let raw = std.bytes.Bytes.with_capacity(4096)
+    let chunk = std.bytes.Bytes.with_capacity(2048)
+    let hdr_end: u64 = std.u64.MAX
+    let content_len: u64 = std.u64.MAX
+    for _i in 0..64 {
+        chunk.clear()
+        let n = std.sys.Net.recv(fd, mut chunk) catch {
+            std.sys.IoError { .. } => break
+        }
+        if n == 0 { break }
+        raw.push_bytes(chunk.view_of())
+        if hdr_end == std.u64.MAX {
+            let cur_s = raw.to_str() ?? ""
+            if (try cur_s.find("\r\n\r\n")).ok() is .Some(sep) {
+                hdr_end = sep + 4
+                let hv: view str = cur_s[0..sep]
+                let lines = hv.to_owned().lines()
+                for li in 1..lines.len() {
+                    let ln = lines[li].trim()
+                    if ln.starts_with("Content-Length:") || ln.starts_with("content-length:") {
+                        let parts = ln.split(":")
+                        if parts.len() >= 2 {
+                            content_len = std.num.parse_u64(parts[1].trim()) ?? std.u64.MAX
+                        }
+                    }
+                }
+            }
+        }
+        if hdr_end != std.u64.MAX && content_len != std.u64.MAX && raw.len() >= hdr_end + content_len {
+            break
+        }
+        if raw.len() > 262_144 { break }
+    }
+    let full = raw.to_str() ?? ""
+    if !full.starts_with("HTTP/1.1 200") && !full.starts_with("HTTP/1.0 200") {
+        return .None
+    }
+    let Some(sep) = (try full.find("\r\n\r\n")).ok() else { return .None }
+    let bv: view str = full[(sep + 4)..full.len()]
+    parse_pulsenet_draft_response(bv.to_owned())
+}

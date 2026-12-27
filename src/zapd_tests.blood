@@ -733,7 +733,16 @@ test "proxy: heal_openai_chat_request locks prefix hash and inject_diagnostic_he
     assert parsed_bt is .Some(bt) && bt.token_count == 42 && bt.max_tokens == 64
     let parsed_bt_cfg = zapd.vaultir_client.parse_bloodtok_config("http://127.0.0.1:8794", 256)
     assert parsed_bt_cfg is .Some(bc) && bc.port == 8794 && bc.max_tokens == 256
-    assert zapd.proxy.render_stack_control_room_html().contains("BloodStack")
+
+    let pn_inj = zapd.proxy.inject_pulsenet_headers(bt_inj.view_of(), 8, "pulse_code_bpe_8M.pnet")
+    let pn_str = pn_inj.to_str() ?? ""
+    assert pn_str.contains("X-ZapD-PulseNet-Draft-Tokens: 8")
+    assert pn_str.contains("X-ZapD-PulseNet-Model: pulse_code_bpe_8M.pnet")
+    let parsed_pn = zapd.vaultir_client.parse_pulsenet_draft_response("{\"model\":\"pulse_code\",\"draft_tokens\":[10,20,30],\"draft_text\":\"pub fn\"}")
+    assert parsed_pn is .Some(pr) && pr.token_count == 3 && pr.model == "pulse_code"
+    let parsed_pn_cfg = zapd.vaultir_client.parse_pulsenet_config("http://127.0.0.1:8795", 8)
+    assert parsed_pn_cfg is .Some(pc) && pc.port == 8795 && pc.draft_k == 8
+    assert zapd.proxy.render_stack_control_room_html().contains("5-Pillar Native Blood AI Control Room")
 }
 
 test "verify: property proof of heal_openai_chat_request locking prefix hash and emitting valid JSON" {

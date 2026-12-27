@@ -28,6 +28,8 @@ pub struct ProxyStats {
     pub rag_redactions_total: u64
     pub rag_injections_flagged: u64
     pub rag_tokens_budgeted_total: u64
+    pub pulsenet_drafts_total: u64
+    pub pulsenet_draft_tokens_total: u64
     pub last_prefix_hash: str
 }
 
@@ -43,6 +45,8 @@ pub fn ProxyStats.new() -> ProxyStats {
         rag_redactions_total: 0
         rag_injections_flagged: 0
         rag_tokens_budgeted_total: 0
+        pulsenet_drafts_total: 0
+        pulsenet_draft_tokens_total: 0
         last_prefix_hash: ""
     }
 }
@@ -154,6 +158,39 @@ priv struct ForwardRequest {
     cage_injection: bool
     bloodtok_tokens: u64
     bloodtok_budget: u64
+    pulsenet_draft_tokens: u64
+    pulsenet_model: str
+}
+
+/// Inject `X-ZapD-PulseNet-*` Mode 2.5 speculative drafting telemetry headers right before `\r\n\r\n`.
+pub fn inject_pulsenet_headers(
+    raw_head: [u8],
+    draft_tokens: u64,
+    model_label: str,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(raw_head.len() + model_label.len() + 96)
+    let split_at: u64 = if raw_head.len() >= 4 {
+        for i in 0..(raw_head.len() - 3) {
+            if raw_head[i] == '\r' && raw_head[i + 1] == '\n' && raw_head[i + 2] == '\r' && raw_head[i + 3] == '\n' {
+                break i
+            }
+        } else {
+            std.u64.MAX
+        }
+    } else {
+        std.u64.MAX
+    }
+    if split_at == std.u64.MAX {
+        out.push_bytes(raw_head)
+        return out
+    }
+    out.push_bytes(raw_head[0..split_at])
+    out.push_str("\r\nX-ZapD-PulseNet-Draft-Tokens: ")
+    out.push_u64(draft_tokens)
+    out.push_str("\r\nX-ZapD-PulseNet-Model: ")
+    out.push_str(model_label)
+    out.push_bytes(raw_head[split_at..raw_head.len()])
+    out
 }
 
 /// Inject `X-ZapD-BloodTok-*` exact BPE budget telemetry headers right before `\r\n\r\n`.
@@ -187,9 +224,9 @@ pub fn inject_bloodtok_headers(
     out
 }
 
-/// Render the unified 4-Pillar BloodStack Control Room (`/stack`) polling ZapD, VaultIR, CageMCP, and BloodTok live.
+/// Render the unified 5-Pillar BloodStack Control Room (`/stack`) polling ZapD, VaultIR, CageMCP, BloodTok, and PulseNet live.
 pub fn render_stack_control_room_html() -> str {
-    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>BloodStack — Unified 4-Pillar Native Blood AI Control Room</title><style>body{margin:0;background:#070a12;color:#e6edf3;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}header{padding:22px 28px;border-bottom:1px solid #1e293b;background:linear-gradient(120deg,#0f172a,#1e1129);display:flex;justify-content:space-between;align-items:center}h1{margin:0;font-size:21px}main{max-width:1200px;margin:24px auto;padding:0 20px;display:grid;gap:18px}.grid4{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px}.card{background:#0f1626;border:1px solid #1e293b;border-radius:14px;padding:18px}.ok{color:#34d399;font-weight:700}.down{color:#f87171;font-weight:700}.meta{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#94a3b8;margin-top:8px;white-space:pre-line}a{color:#38bdf8;text-decoration:none;font-size:13px;font-weight:600}.pipe{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-family:ui-monospace,monospace;font-size:13px}.pill{background:#172036;border:1px solid #334155;padding:6px 12px;border-radius:999px}</style></head><body><header><div><h1>BloodStack <span style=\"color:#38bdf8\">v1.6.0</span> — 4-Pillar Native Blood AI Agent Control Room</h1><div style=\"font-size:12px;color:#94a3b8\">100% Native Blood • Zero Runtime Deps • Zero std.Unsafe • 3,270 Formal pkg/verify Trials</div></div><div id=\"allStatus\" class=\"ok\">POLLING...</div></header><main><section class=\"card\"><div class=\"pipe\"><span class=\"pill\">Prompt</span>→<span class=\"pill\" style=\"border-color:#38bdf8\">1. ZapD :8791 (Heal+HRW)</span>→<span class=\"pill\" style=\"border-color:#a855f7\">2. VaultIR :8792 (RAG)</span>→<span class=\"pill\" style=\"border-color:#f43f5e\">3. CageMCP :8793 (Guard)</span>→<span class=\"pill\" style=\"border-color:#fbbf24\">4. BloodTok :8794 (Budget)</span>→<span class=\"pill\" style=\"border-color:#34d399\">LLM</span></div></section><section class=\"grid4\"><div class=\"card\"><h3 style=\"margin:0;color:#38bdf8\">ZapD (:8791)</h3><div id=\"sZap\" class=\"meta\">Checking...</div><div style=\"margin-top:10px\"><a href=\"http://127.0.0.1:8791/ui\" target=\"_blank\">Open ZapD Dashboard ↗</a></div></div><div class=\"card\"><h3 style=\"margin:0;color:#c084fc\">VaultIR (:8792)</h3><div id=\"sVault\" class=\"meta\">Checking...</div><div style=\"margin-top:10px\"><a href=\"http://127.0.0.1:8792/ui\" target=\"_blank\">Open Memory Explorer ↗</a></div></div><div class=\"card\"><h3 style=\"margin:0;color:#fb7185\">CageMCP (:8793)</h3><div id=\"sCage\" class=\"meta\">Checking...</div><div style=\"margin-top:10px\"><a href=\"http://127.0.0.1:8793/ui\" target=\"_blank\">Open Security Console ↗</a></div></div><div class=\"card\"><h3 style=\"margin:0;color:#fbbf24\">BloodTok (:8794)</h3><div id=\"sTok\" class=\"meta\">Checking...</div><div style=\"margin-top:10px\"><a href=\"http://127.0.0.1:8794/ui\" target=\"_blank\">Open Token Visualizer ↗</a></div></div></section></main><script>async function poll(){let up=0;try{const z=await (await fetch('/proxy/stats')).json();up++;document.getElementById('sZap').textContent='ONLINE\nForwarded: '+z.requests_forwarded+'\nHealed: '+z.chat_requests_healed+'\nRAG Injections: '+z.rag_injections+'\nCage Redactions: '+z.rag_redactions_total+'\nBloodTok Budgeted: '+z.rag_tokens_budgeted_total+' tok';}catch(e){document.getElementById('sZap').textContent='OFFLINE';}try{const v=await (await fetch('http://127.0.0.1:8792/stats')).json();up++;document.getElementById('sVault').textContent='ONLINE\nMemories: '+v.active_records+'\nEntities: '+v.unique_entities+'\nBM25 Terms: '+v.bm25_terms+'\nSearches: '+v.searches;}catch(e){document.getElementById('sVault').textContent='OFFLINE';}try{const c=await (await fetch('http://127.0.0.1:8793/stats')).json();up++;document.getElementById('sCage').textContent='ONLINE\nEvaluated: '+c.calls_evaluated+'\nDenied: '+c.calls_denied+'\nRedacted: '+c.outputs_redacted+'\nBLAKE3 Chain: '+(c.audit_chain_valid?'VALID ('+c.audit_entries+')':'TAMPERED');}catch(e){document.getElementById('sCage').textContent='OFFLINE';}try{const t=await (await fetch('http://127.0.0.1:8794/stats')).json();up++;document.getElementById('sTok').textContent='ONLINE\nVocab: '+t.vocab+' ('+t.vocab_size+')\nRequests: '+t.requests_served+'\nTokens Emitted: '+t.tokens_emitted;}catch(e){document.getElementById('sTok').textContent='OFFLINE';}const el=document.getElementById('allStatus');el.textContent=up+'/4 PILLARS ONLINE';el.className=up===4?'ok':'down';}poll();setInterval(poll,3000);</script></body></html>"
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>BloodStack — Unified 5-Pillar Native Blood AI Control Room</title><style>body{margin:0;background:#070a12;color:#e6edf3;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}header{padding:22px 28px;border-bottom:1px solid #1e293b;background:linear-gradient(120deg,#0f172a,#10261d);display:flex;justify-content:space-between;align-items:center}h1{margin:0;font-size:21px}main{max-width:1280px;margin:24px auto;padding:0 20px;display:grid;gap:18px}.grid5{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px}.card{background:#0f1626;border:1px solid #1e293b;border-radius:14px;padding:18px}.ok{color:#34d399;font-weight:700}.down{color:#f87171;font-weight:700}.meta{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#94a3b8;margin-top:8px;white-space:pre-line}a{color:#38bdf8;text-decoration:none;font-size:13px;font-weight:600}.pipe{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-family:ui-monospace,monospace;font-size:13px}.pill{background:#172036;border:1px solid #334155;padding:6px 12px;border-radius:999px}</style></head><body><header><div><h1>BloodStack <span style=\"color:#38bdf8\">v1.7.0</span> — 5-Pillar Native Blood AI Control Room</h1><div style=\"font-size:12px;color:#94a3b8\">100% Native Blood • Zero Runtime Deps • Zero std.Unsafe • 4,570+ Formal pkg/verify Trials</div></div><div id=\"allStatus\" class=\"ok\">POLLING...</div></header><main><section class=\"card\"><div class=\"pipe\"><span class=\"pill\">Prompt</span>→<span class=\"pill\" style=\"border-color:#38bdf8\">1. ZapD :8791 (Heal+HRW)</span>→<span class=\"pill\" style=\"border-color:#a855f7\">2. VaultIR :8792 (RAG)</span>→<span class=\"pill\" style=\"border-color:#f43f5e\">3. CageMCP :8793 (Guard)</span>→<span class=\"pill\" style=\"border-color:#fbbf24\">4. BloodTok :8794 (Budget)</span>→<span class=\"pill\" style=\"border-color:#10b981\">5. PulseNet :8795 (1.58-bit Draft)</span>→<span class=\"pill\" style=\"border-color:#34d399\">LLM</span></div></section><section class=\"grid5\"><div class=\"card\"><h3 style=\"margin:0;color:#38bdf8\">1. ZapD (:8791)</h3><div id=\"sZap\" class=\"meta\">Checking...</div><div style=\"margin-top:10px\"><a href=\"http://127.0.0.1:8791/ui\" target=\"_blank\">Open ZapD Dashboard ↗</a></div></div><div class=\"card\"><h3 style=\"margin:0;color:#c084fc\">2. VaultIR (:8792)</h3><div id=\"sVault\" class=\"meta\">Checking...</div><div style=\"margin-top:10px\"><a href=\"http://127.0.0.1:8792/ui\" target=\"_blank\">Open Memory Explorer ↗</a></div></div><div class=\"card\"><h3 style=\"margin:0;color:#fb7185\">3. CageMCP (:8793)</h3><div id=\"sCage\" class=\"meta\">Checking...</div><div style=\"margin-top:10px\"><a href=\"http://127.0.0.1:8793/ui\" target=\"_blank\">Open Security Console ↗</a></div></div><div class=\"card\"><h3 style=\"margin:0;color:#fbbf24\">4. BloodTok (:8794)</h3><div id=\"sTok\" class=\"meta\">Checking...</div><div style=\"margin-top:10px\"><a href=\"http://127.0.0.1:8794/ui\" target=\"_blank\">Open Token Visualizer ↗</a></div></div><div class=\"card\"><h3 style=\"margin:0;color:#10b981\">5. PulseNet (:8795)</h3><div id=\"sPulse\" class=\"meta\">Checking...</div><div style=\"margin-top:10px\"><a href=\"http://127.0.0.1:8795/ui\" target=\"_blank\">Open Neural &amp; Codec Lab ↗</a></div></div></section></main><script>async function poll(){let up=0;try{const z=await (await fetch('/proxy/stats')).json();up++;document.getElementById('sZap').textContent='ONLINE\nForwarded: '+z.requests_forwarded+'\nHealed: '+z.chat_requests_healed+'\nRAG Injections: '+z.rag_injections+'\nCage Redactions: '+z.rag_redactions_total+'\nBloodTok Budgeted: '+z.rag_tokens_budgeted_total+' tok\nPulseNet Drafts: '+z.pulsenet_drafts_total+' ('+z.pulsenet_draft_tokens_total+' tok)';}catch(e){document.getElementById('sZap').textContent='OFFLINE';}try{const v=await (await fetch('http://127.0.0.1:8792/stats')).json();up++;document.getElementById('sVault').textContent='ONLINE\nMemories: '+v.active_records+'\nEntities: '+v.unique_entities+'\nBM25 Terms: '+v.bm25_terms+'\nSearches: '+v.searches;}catch(e){document.getElementById('sVault').textContent='OFFLINE';}try{const c=await (await fetch('http://127.0.0.1:8793/stats')).json();up++;document.getElementById('sCage').textContent='ONLINE\nEvaluated: '+c.calls_evaluated+'\nDenied: '+c.calls_denied+'\nRedacted: '+c.outputs_redacted+'\nBLAKE3 Chain: '+(c.audit_chain_valid?'VALID ('+c.audit_entries+')':'TAMPERED');}catch(e){document.getElementById('sCage').textContent='OFFLINE';}try{const t=await (await fetch('http://127.0.0.1:8794/stats')).json();up++;document.getElementById('sTok').textContent='ONLINE\nVocab: '+t.vocab+' ('+t.vocab_size+')\nRequests: '+t.requests_served+'\nTokens Emitted: '+t.tokens_emitted;}catch(e){document.getElementById('sTok').textContent='OFFLINE';}try{const p=await (await fetch('http://127.0.0.1:8795/health')).json();up++;document.getElementById('sPulse').textContent='ONLINE (v'+p.version+')\nModel: '+p.model+'\nVocab: '+p.vocab_size+' (BPE)\nO(1) State: '+(p.o1_state_bytes/1024).toFixed(1)+' KB\nKV Cache: 0 B';}catch(e){document.getElementById('sPulse').textContent='OFFLINE';}const el=document.getElementById('allStatus');el.textContent=up+'/5 PILLARS ONLINE';el.className=up===5?'ok':'down';}poll();setInterval(poll,3000);</script></body></html>"
 }
 
 /// Inject `X-ZapD-CageMCP-*` security headers right before `\r\n\r\n` when CageMCP guarded the RAG context.
@@ -271,7 +308,8 @@ priv fn forward_to_replica(
             if !headers_forwarded && !header_buf.is_empty() {
                 let inj1 = inject_diagnostic_headers(header_buf.view_of(), fwd.prefix_hash, fwd.healed_lines, fwd.rag_hits, replica_label)
                 let inj2 = inject_cagemcp_headers(inj1.view_of(), fwd.cage_redactions, fwd.cage_injection)
-                let injected = inject_bloodtok_headers(inj2.view_of(), fwd.bloodtok_tokens, fwd.bloodtok_budget)
+                let inj3 = inject_bloodtok_headers(inj2.view_of(), fwd.bloodtok_tokens, fwd.bloodtok_budget)
+                let injected = inject_pulsenet_headers(inj3.view_of(), fwd.pulsenet_draft_tokens, fwd.pulsenet_model)
                 std.sys.Net.send(client_fd, injected) catch {
                     std.sys.IoError { .. } => std.sys.Stdio.eprintln("zapd proxy: client closed before final flush")
                 }
@@ -296,7 +334,8 @@ priv fn forward_to_replica(
             if has_sep || header_buf.len() >= 16384 {
                 let inj1 = inject_diagnostic_headers(hv, fwd.prefix_hash, fwd.healed_lines, fwd.rag_hits, replica_label)
                 let inj2 = inject_cagemcp_headers(inj1.view_of(), fwd.cage_redactions, fwd.cage_injection)
-                let injected = inject_bloodtok_headers(inj2.view_of(), fwd.bloodtok_tokens, fwd.bloodtok_budget)
+                let inj3 = inject_bloodtok_headers(inj2.view_of(), fwd.bloodtok_tokens, fwd.bloodtok_budget)
+                let injected = inject_pulsenet_headers(inj3.view_of(), fwd.pulsenet_draft_tokens, fwd.pulsenet_model)
                 std.sys.Net.send(client_fd, injected) catch {
                     std.sys.IoError { .. } => return true
                 }
@@ -324,6 +363,7 @@ pub fn serve_proxy(
     vaultir_cfg: Option<zapd.vaultir_client.VaultIrConfig>,
     cagemcp_cfg: Option<zapd.vaultir_client.CageMcpConfig>,
     bloodtok_cfg: Option<zapd.vaultir_client.BloodTokConfig>,
+    pulsenet_cfg: Option<zapd.vaultir_client.PulseNetConfig>,
 ) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let endpoints: Vec<UpstreamEndpoint> = []
     let url_list: Vec<str> = []
@@ -356,7 +396,7 @@ pub fn serve_proxy(
         }
     }
 
-    std.sys.Stdio.write_out("ZapD v1.6.0 Auto-Healing Reverse Proxy + 4-Pillar BloodStack (Blood Native)\n")?
+    std.sys.Stdio.write_out("ZapD v1.7.0 Auto-Healing Reverse Proxy + 5-Pillar BloodStack (Blood Native)\n")?
     std.sys.Stdio.write_out("  Listen    : http://127.0.0.1:${port}\n")?
     for i in 0..endpoints.len() {
         std.sys.Stdio.write_out("  Upstream ${i} : ${endpoints[i].raw_url}\n")?
@@ -369,6 +409,9 @@ pub fn serve_proxy(
     }
     if bloodtok_cfg is .Some(bc) {
         std.sys.Stdio.write_out("  BloodTok  : ${bc.raw_url} (exact BPE RAG budget <= ${bc.max_tokens} tokens)\n")?
+    }
+    if pulsenet_cfg is .Some(pc) {
+        std.sys.Stdio.write_out("  PulseNet  : ${pc.raw_url} (Mode 2.5 1.58-bit Tri-LDS speculative draft k=${pc.draft_k})\n")?
     }
     std.sys.Stdio.write_out("  OpenAI API: http://127.0.0.1:${port}/v1/chat/completions (auto-healed + BLAKE3 HRW)\n")?
     std.sys.Stdio.write_out("  Stack UI  : http://127.0.0.1:${port}/stack  |  ZapD UI: http://127.0.0.1:${port}/ui\n")?
@@ -412,6 +455,10 @@ pub fn serve_proxy(
                         sb.push_u64(stats.rag_injections_flagged)
                         sb.push_str(",\"rag_tokens_budgeted_total\":")
                         sb.push_u64(stats.rag_tokens_budgeted_total)
+                        sb.push_str(",\"pulsenet_drafts_total\":")
+                        sb.push_u64(stats.pulsenet_drafts_total)
+                        sb.push_str(",\"pulsenet_draft_tokens_total\":")
+                        sb.push_u64(stats.pulsenet_draft_tokens_total)
                         sb.push_str(",\"last_prefix_hash\":")
                         zapd.ir.push_json_str(mut sb, stats.last_prefix_hash)
                         sb.push_byte('}')
@@ -431,12 +478,15 @@ pub fn serve_proxy(
                         let cage_injection = false
                         let bloodtok_tokens: u64 = 0
                         let bloodtok_budget: u64 = 0
+                        let pulsenet_draft_tokens: u64 = 0
+                        let pulsenet_model = "none"
 
                         if method == "POST" && path == "/v1/chat/completions" {
-                            // 4-Pillar Native Blood Pipeline: VaultIR (RAG) -> CageMCP (Guard) -> BloodTok (Exact BPE Budget) -> ZapD (Heal)
+                            // 5-Pillar Native Blood Pipeline: VaultIR (RAG) -> CageMCP (Guard) -> BloodTok (Exact BPE Budget) -> PulseNet (Mode 2.5 Draft) -> ZapD (Heal)
+                            let uq_opt = zapd.compile.extract_last_user_query(body)
                             let rag_mem_opt: Option<str> = .None
                             if vaultir_cfg is .Some(vc) {
-                                if zapd.compile.extract_last_user_query(body) is .Some(uq) {
+                                if uq_opt is .Some(uq) {
                                     if zapd.vaultir_client.query_vaultir(vc, uq) is .Some(rag) {
                                         rag_hits = rag.hit_count
                                         let final_rag = rag.memory_text
@@ -466,6 +516,16 @@ pub fn serve_proxy(
                                         stats.rag_slices_total += rag.hit_count
                                         eng.proxy_rag_injections = stats.rag_injections
                                         eng.proxy_rag_slices = stats.rag_slices_total
+                                    }
+                                }
+                            }
+                            if pulsenet_cfg is .Some(pc) {
+                                if uq_opt is .Some(uq) {
+                                    if zapd.vaultir_client.draft_with_pulsenet(pc, uq) is .Some(dr) {
+                                        pulsenet_draft_tokens = dr.token_count
+                                        pulsenet_model = dr.model
+                                        stats.pulsenet_drafts_total += 1
+                                        stats.pulsenet_draft_tokens_total += dr.token_count
                                     }
                                 }
                             }
@@ -504,6 +564,8 @@ pub fn serve_proxy(
                             cage_injection
                             bloodtok_tokens
                             bloodtok_budget
+                            pulsenet_draft_tokens
+                            pulsenet_model
                         }
                         let forwarded = for ri in 0..ranked.len() {
                             if find_upstream_by_url(endpoints, ranked[ri]) is .Some(ep) {
