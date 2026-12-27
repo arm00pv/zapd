@@ -30,6 +30,8 @@ pub struct ZapMetrics {
     pub proxy_lines_healed: u64
     pub proxy_prefix_hits: u64
     pub proxy_failovers: u64
+    pub proxy_rag_injections: u64
+    pub proxy_rag_slices: u64
     pub proxy_last_prefix_hash: str
 }
 
@@ -58,6 +60,8 @@ pub struct ZapEngine {
     pub proxy_lines_healed: u64
     pub proxy_prefix_hits: u64
     pub proxy_failovers: u64
+    pub proxy_rag_injections: u64
+    pub proxy_rag_slices: u64
     pub proxy_last_prefix_hash: str
 }
 
@@ -91,6 +95,8 @@ pub fn ZapEngine.new(config: zapd.controller.ZapConfig) -> ZapEngine {
         proxy_lines_healed: 0
         proxy_prefix_hits: 0
         proxy_failovers: 0
+        proxy_rag_injections: 0
+        proxy_rag_slices: 0
         proxy_last_prefix_hash: ""
     }
 }
@@ -318,6 +324,8 @@ pub fn ZapEngine.metrics(eng: ZapEngine) -> ZapMetrics {
         proxy_lines_healed: eng.proxy_lines_healed
         proxy_prefix_hits: eng.proxy_prefix_hits
         proxy_failovers: eng.proxy_failovers
+        proxy_rag_injections: eng.proxy_rag_injections
+        proxy_rag_slices: eng.proxy_rag_slices
         proxy_last_prefix_hash: eng.proxy_last_prefix_hash.clone()
     }
 }

@@ -23,6 +23,8 @@ pub struct ProxyStats {
     pub total_lines_healed: u64
     pub prefix_cache_hits: u64
     pub replica_failovers: u64
+    pub rag_injections: u64
+    pub rag_slices_total: u64
     pub last_prefix_hash: str
 }
 
@@ -33,6 +35,8 @@ pub fn ProxyStats.new() -> ProxyStats {
         total_lines_healed: 0
         prefix_cache_hits: 0
         replica_failovers: 0
+        rag_injections: 0
+        rag_slices_total: 0
         last_prefix_hash: ""
     }
 }
@@ -98,6 +102,7 @@ pub fn inject_diagnostic_headers(
     raw_head: [u8],
     prefix_hash: str,
     healed_lines: u64,
+    rag_hits: u64,
     replica_label: str,
 ) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(raw_head.len() + 192)
@@ -123,6 +128,8 @@ pub fn inject_diagnostic_headers(
     out.push_str(prefix_hash)
     out.push_str("\r\nX-ZapD-Healed-Lines: ")
     out.push_u64(healed_lines)
+    out.push_str("\r\nX-ZapD-RAG-Hits: ")
+    out.push_u64(rag_hits)
     out.push_str("\r\nX-ZapD-Replica: ")
     out.push_str(replica_label)
     out.push_str("\r\nAccess-Control-Allow-Origin: *")
@@ -136,6 +143,7 @@ priv struct ForwardRequest {
     body: str
     prefix_hash: str
     healed_lines: u64
+    rag_hits: u64
 }
 
 /// Forward a single HTTP request to `ep` and stream the complete response (including live SSE chunks)
@@ -184,7 +192,7 @@ priv fn forward_to_replica(
         }
         if n == 0 {
             if !headers_forwarded && !header_buf.is_empty() {
-                let injected = inject_diagnostic_headers(header_buf.view_of(), fwd.prefix_hash, fwd.healed_lines, replica_label)
+                let injected = inject_diagnostic_headers(header_buf.view_of(), fwd.prefix_hash, fwd.healed_lines, fwd.rag_hits, replica_label)
                 std.sys.Net.send(client_fd, injected) catch {
                     std.sys.IoError { .. } => std.sys.Stdio.eprintln("zapd proxy: client closed before final flush")
                 }
@@ -207,7 +215,7 @@ priv fn forward_to_replica(
                 false
             }
             if has_sep || header_buf.len() >= 16384 {
-                let injected = inject_diagnostic_headers(hv, fwd.prefix_hash, fwd.healed_lines, replica_label)
+                let injected = inject_diagnostic_headers(hv, fwd.prefix_hash, fwd.healed_lines, fwd.rag_hits, replica_label)
                 std.sys.Net.send(client_fd, injected) catch {
                     std.sys.IoError { .. } => return true
                 }
@@ -232,6 +240,7 @@ pub fn serve_proxy(
     upstream_urls: [str],
     batch_size: u64,
     snapshot_path: Option<str>,
+    vaultir_cfg: Option<zapd.vaultir_client.VaultIrConfig>,
 ) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let endpoints: Vec<UpstreamEndpoint> = []
     let url_list: Vec<str> = []
@@ -264,10 +273,13 @@ pub fn serve_proxy(
         }
     }
 
-    std.sys.Stdio.write_out("ZapD v1.4.0 Auto-Healing Reverse Proxy + Sidecar (Blood Native)\n")?
+    std.sys.Stdio.write_out("ZapD v1.5.0 Auto-Healing Reverse Proxy + Sidecar (Blood Native)\n")?
     std.sys.Stdio.write_out("  Listen    : http://127.0.0.1:${port}\n")?
     for i in 0..endpoints.len() {
         std.sys.Stdio.write_out("  Upstream ${i} : ${endpoints[i].raw_url}\n")?
+    }
+    if vaultir_cfg is .Some(vc) {
+        std.sys.Stdio.write_out("  VaultIR   : ${vc.raw_url} (auto-RAG top_k=${vc.top_k} -> ctxir MemorySlice)\n")?
     }
     std.sys.Stdio.write_out("  OpenAI API: http://127.0.0.1:${port}/v1/chat/completions (auto-healed + BLAKE3 HRW)\n")?
     std.sys.Stdio.write_out("  Dashboard : http://127.0.0.1:${port}/ui\n")?
@@ -293,6 +305,10 @@ pub fn serve_proxy(
                         sb.push_u64(stats.prefix_cache_hits)
                         sb.push_str(",\"replica_failovers\":")
                         sb.push_u64(stats.replica_failovers)
+                        sb.push_str(",\"rag_injections\":")
+                        sb.push_u64(stats.rag_injections)
+                        sb.push_str(",\"rag_slices_total\":")
+                        sb.push_u64(stats.rag_slices_total)
                         sb.push_str(",\"last_prefix_hash\":")
                         zapd.ir.push_json_str(mut sb, stats.last_prefix_hash)
                         sb.push_byte('}')
@@ -307,9 +323,29 @@ pub fn serve_proxy(
                         let fwd_body = body.clone()
                         let p_hash = zapd.ir.blake3_hex(b"ctxir:prefix:v1")
                         let healed_n: u64 = 0
+                        let rag_hits: u64 = 0
 
                         if method == "POST" && path == "/v1/chat/completions" {
-                            if (try zapd.compile.heal_openai_chat_request(mut eng.healer, body)).ok() is .Some(h) {
+                            // Optional transparent VaultIR Auto-RAG retrieval before healing!
+                            let rag_mem_opt: Option<str> = .None
+                            if vaultir_cfg is .Some(vc) {
+                                if zapd.compile.extract_last_user_query(body) is .Some(uq) {
+                                    if zapd.vaultir_client.query_vaultir(vc, uq) is .Some(rag) {
+                                        rag_hits = rag.hit_count
+                                        rag_mem_opt = .Some(rag.memory_text)
+                                        stats.rag_injections += 1
+                                        stats.rag_slices_total += rag.hit_count
+                                        eng.proxy_rag_injections = stats.rag_injections
+                                        eng.proxy_rag_slices = stats.rag_slices_total
+                                    }
+                                }
+                            }
+
+                            let healed_opt = match rag_mem_opt {
+                                .Some(rm) => (try zapd.compile.heal_and_augment_chat_request(mut eng.healer, body, .Some(rm))).ok()
+                                .None => (try zapd.compile.heal_openai_chat_request(mut eng.healer, body)).ok()
+                            }
+                            if healed_opt is .Some(h) {
                                 fwd_body = h.body_json
                                 p_hash = h.stable_prefix_hash
                                 healed_n = h.healed_lines
@@ -334,6 +370,7 @@ pub fn serve_proxy(
                             body: fwd_body
                             prefix_hash: p_hash
                             healed_lines: healed_n
+                            rag_hits
                         }
                         let forwarded = for ri in 0..ranked.len() {
                             if find_upstream_by_url(endpoints, ranked[ri]) is .Some(ep) {

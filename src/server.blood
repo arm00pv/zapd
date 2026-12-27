@@ -152,6 +152,10 @@ priv fn metrics_json(eng: zapd.engine.ZapEngine) -> str {
     out.push_u64(m.proxy_prefix_hits)
     out.push_str(",\"proxy_failovers\":")
     out.push_u64(m.proxy_failovers)
+    out.push_str(",\"proxy_rag_injections\":")
+    out.push_u64(m.proxy_rag_injections)
+    out.push_str(",\"proxy_rag_slices\":")
+    out.push_u64(m.proxy_rag_slices)
     out.push_str(",\"proxy_last_prefix_hash\":")
     zapd.ir.push_json_str(mut out, m.proxy_last_prefix_hash)
     out.push_byte('}')
@@ -223,6 +227,14 @@ priv fn metrics_prometheus(eng: zapd.engine.ZapEngine) -> str {
     out.push_str("# TYPE zapd_proxy_failovers_total counter\n")
     out.push_str("zapd_proxy_failovers_total ")
     out.push_u64(m.proxy_failovers)
+    out.push_str("\n# HELP zapd_proxy_rag_injections_total Transparent VaultIR auto-RAG injections\n")
+    out.push_str("# TYPE zapd_proxy_rag_injections_total counter\n")
+    out.push_str("zapd_proxy_rag_injections_total ")
+    out.push_u64(m.proxy_rag_injections)
+    out.push_str("\n# HELP zapd_proxy_rag_slices_total Total VaultIR ctxir MemorySlices injected\n")
+    out.push_str("# TYPE zapd_proxy_rag_slices_total counter\n")
+    out.push_str("zapd_proxy_rag_slices_total ")
+    out.push_u64(m.proxy_rag_slices)
     out.push_byte('\n')
     out.to_str() ?? ""
 }
@@ -252,7 +264,7 @@ priv fn dashboard_html() -> str {
 <body>
 <div class="wrap">
   <h1>ZapD Unified Console</h1>
-  <div class="sub">Prefill Auto-Healing Proxy (ctxir 5-Strata IR) + Block-Parallel Lossless Decoder &middot; Native Blood v1.4.0</div>
+  <div class="sub">Prefill Auto-Healing Proxy (ctxir 5-Strata IR) + VaultIR Auto-RAG + Block-Parallel Lossless Decoder &middot; Native Blood v1.5.0</div>
   <div class="lbl" style="margin:0 0 10px;">Decode Engine (Block-Parallel Speculation)</div>
   <div class="grid">
     <div class="card"><div class="lbl">Mean &tau; (tok/pass)</div><div class="val accent" id="tau">1.00x</div></div>
@@ -269,6 +281,7 @@ priv fn dashboard_html() -> str {
     <div class="card"><div class="lbl">Volatile Lines Relocated</div><div class="val" id="p_lines">0</div></div>
     <div class="card"><div class="lbl">Prefix Cache Hits</div><div class="val accent" id="p_hits">0</div></div>
     <div class="card"><div class="lbl">HRW Replica Failovers</div><div class="val" id="p_fail">0</div></div>
+    <div class="card"><div class="lbl">VaultIR Auto-RAG Hits</div><div class="val accent" id="p_rag">0</div></div>
     <div class="card"><div class="lbl">Active Prefix Hash</div><div class="val" style="font-size:1rem;font-family:monospace;" id="p_hash">&mdash;</div></div>
   </div>
   <div class="card">
@@ -324,6 +337,7 @@ async function tick(){
     document.getElementById('p_lines').textContent = m.proxy_lines_healed || 0;
     document.getElementById('p_hits').textContent = m.proxy_prefix_hits || 0;
     document.getElementById('p_fail').textContent = m.proxy_failovers || 0;
+    document.getElementById('p_rag').textContent = (m.proxy_rag_injections || 0) + ' (' + (m.proxy_rag_slices || 0) + ' slices)';
     const h = m.proxy_last_prefix_hash || '';
     document.getElementById('p_hash').textContent = h ? h.slice(0, 16) + '...' : '—';
     const tot = Math.max(1, m.hot_sam_wins + m.structural_wins + m.warm_sam_wins + m.transition_wins + (m.microhead_wins || 0) + (m.neural_wins || 0));
@@ -343,7 +357,7 @@ tick(); setInterval(tick, 1000);
 /// Separated from socket I/O so it can be unit-tested deterministically with zero network overhead!
 pub fn handle_request(mut eng: zapd.engine.ZapEngine, method: str, path: str, body: str) -> HttpResponse {
     if method == "GET" && path == "/health" {
-        return ok_json("{\"status\":\"ok\",\"engine\":\"zapd-blood\",\"version\":\"1.4.0\"}")
+        return ok_json("{\"status\":\"ok\",\"engine\":\"zapd-blood\",\"version\":\"1.5.0\"}")
     }
     if method == "GET" && path == "/metrics" {
         return ok_json(metrics_json(eng))

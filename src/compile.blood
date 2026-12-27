@@ -455,6 +455,30 @@ priv struct CanonToolEntry {
     canon_json: str
 }
 
+/// Extract the latest `role == "user"` text content from an OpenAI `/v1/chat/completions` payload.
+pub fn extract_last_user_query(raw_json: str) -> Option<str> {
+    let cur = std.json.Cursor.new(raw_json)
+    let res: Option<str> = try {
+        let last_q: Option<str> = .None
+        if cur.opt_field("messages")? is .Some(msgs) {
+            let iter = msgs
+            while iter.next_elem()? is .Some(m) {
+                if m.str_or("role", "")? == "user" {
+                    if m.opt_str("content")? is .Some(c) {
+                        if !c.trim().is_empty() {
+                            last_q = .Some(c)
+                        }
+                    }
+                }
+            }
+        }
+        last_q
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    res
+}
+
 /// Zero-regex live auto-healer for incoming OpenAI-compatible `POST /v1/chat/completions` JSON.
 /// Preserves EVERY top-level request field (`model`, `stream`, `temperature`, `tools`, `options`, etc.)
 /// verbatim while:
@@ -465,6 +489,16 @@ priv struct CanonToolEntry {
 pub fn heal_openai_chat_request(
     mut healer: zapd.lint.PrefixDiffHealer,
     raw_json: str,
+) -> HealedChatRequest fails { std.json.Bad } {
+    heal_and_augment_chat_request(mut healer, raw_json, .None)?
+}
+
+/// Same as `heal_openai_chat_request`, plus optionally injects a deterministic `VaultIR` `MemorySlice`
+/// block strictly between `PinnedPrefix` and `Turn` (exact `ctxir` 5-Strata ordering!).
+pub fn heal_and_augment_chat_request(
+    mut healer: zapd.lint.PrefixDiffHealer,
+    raw_json: str,
+    rag_memory_opt: Option<str>,
 ) -> HealedChatRequest fails { std.json.Bad } {
     let cur = std.json.Cursor.new(raw_json)
     if cur.kind()? != .Object {
@@ -536,6 +570,15 @@ pub fn heal_openai_chat_request(
                     out.push_byte('}')
                     emitted_m += 1
                 }
+            }
+
+            // Inject VaultIR MemorySlices strictly after PinnedPrefix and before Turn (ctxir Stratum 2!)
+            if rag_memory_opt is .Some(rag_txt) && !rag_txt.is_empty() {
+                if emitted_m > 0 { out.push_byte(',') }
+                out.push_str("{\"role\":\"system\",\"content\":")
+                zapd.ir.push_json_str(mut out, rag_txt)
+                out.push_byte('}')
+                emitted_m += 1
             }
 
             for mi in 0..other_msgs_raw.len() {

@@ -1,0 +1,145 @@
+namespace zapd.vaultir_client
+
+// Native Blood Zero-Dependency HTTP/1.1 Client for Automatic VaultIR RAG Injection.
+// Connects `zapd proxy` directly to a live `vaultir serve` instance over `std.sys.Net` so ANY
+// OpenAI-compatible client automatically gets deterministic, `SortById`-ordered `ctxir` MemorySlice
+// retrieval injected between `PinnedPrefix` and `Turn` — with ZERO LangChain or Python glue!
+
+@derive(Eq, Show)
+pub struct VaultIrConfig {
+    pub raw_url: str
+    pub host: str
+    pub ip: std.sys.Ipv4Addr
+    pub port: u16
+    pub top_k: u64 = 3
+    pub scope: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct RagInjection {
+    pub hit_count: u64
+    pub ctxir_prefix_hash: str
+    pub memory_text: str
+}
+
+/// Parse a VaultIR endpoint URL (e.g. `http://127.0.0.1:8792`) into a `VaultIrConfig`.
+pub fn parse_vaultir_config(raw_url: str, top_k: u64, scope: Option<str>) -> Option<VaultIrConfig> {
+    let Some(ep) = zapd.proxy.parse_upstream(raw_url) else { return .None }
+    .Some(VaultIrConfig {
+        raw_url: ep.raw_url
+        host: ep.host
+        ip: ep.ip
+        port: ep.port
+        top_k: std.num.max(1u64, top_k)
+        scope: scope.clone()
+    })
+}
+
+/// Parse VaultIR's `POST /v1/search` JSON response, extracting `ctxir_prefix_hash` and
+/// formatting all deterministic `SortById`-ordered `ctxir_memory_slices` into one MemorySlice block.
+pub fn parse_vaultir_search_response(body_json: str) -> Option<RagInjection> {
+    let cur = std.json.Cursor.new(body_json)
+    let res: Option<RagInjection> = try {
+        let prefix_hash = cur.str_or("ctxir_prefix_hash", "")?
+        let out = std.bytes.Bytes.with_capacity(1024)
+        let count: u64 = 0
+
+        if cur.opt_field("ctxir_memory_slices")? is .Some(arr) {
+            let iter = arr
+            while iter.next_elem()? is .Some(blk) {
+                let bid = blk.str_or("id", "")?
+                if blk.opt_field("payload")? is .Some(pay) {
+                    let content = pay.str_or("content", "")?
+                    let src_id: str = if pay.opt_field("provenance")? is .Some(prov) {
+                        prov.str_or("source_id", "vaultir")?
+                    } else {
+                        "vaultir"
+                    }
+                    if !content.is_empty() {
+                        if count == 0 {
+                            out.push_str("[VaultIR Retrieved MemorySlices — ctxir SortById]\n")
+                        } else {
+                            out.push_str("\n---\n")
+                        }
+                        out.push_str("Source: ")
+                        out.push_str(src_id)
+                        out.push_str(" (id=")
+                        out.push_str(bid)
+                        out.push_str(")\n")
+                        out.push_str(content)
+                        count += 1
+                    }
+                }
+            }
+        }
+        if count == 0 {
+            .None
+        } else {
+            .Some(RagInjection {
+                hit_count: count
+                ctxir_prefix_hash: prefix_hash
+                memory_text: out.to_str() ?? ""
+            })
+        }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    res
+}
+
+/// Query a live `vaultir serve` instance over `std.sys.Net` for deterministic `ctxir` MemorySlices.
+/// Gracefully returns `.None` if VaultIR is unreachable so `zapd proxy` never fails open requests.
+pub fn query_vaultir(cfg: VaultIrConfig, query_text: str) -> Option<RagInjection> needs { std.sys.Net } {
+    if query_text.trim().is_empty() { return .None }
+    let addr = std.sys.SocketAddr.V4 { ip: cfg.ip, port: cfg.port }
+    let fd = match try std.sys.Net.connect(addr, .None) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let body = std.bytes.Bytes.with_capacity(query_text.len() + 96)
+    body.push_str("{\"query\":")
+    zapd.ir.push_json_str(mut body, query_text)
+    body.push_str(",\"top_k\":")
+    body.push_u64(cfg.top_k)
+    if cfg.scope is .Some(sc) {
+        body.push_str(",\"scope\":")
+        zapd.ir.push_json_str(mut body, sc)
+    }
+    body.push_byte('}')
+
+    let req = std.bytes.Bytes.with_capacity(body.len() + 192)
+    req.push_str("POST /v1/search HTTP/1.1\r\nHost: ")
+    req.push_str(cfg.host)
+    req.push_byte(':')
+    req.push_u64(cfg.port.to_u64())
+    req.push_str("\r\nContent-Type: application/json\r\nContent-Length: ")
+    req.push_u64(body.len())
+    req.push_str("\r\nConnection: close\r\n\r\n")
+    req.push_bytes(body.view_of())
+
+    std.sys.Net.send(fd, req) catch {
+        std.sys.IoError { .. } => return .None
+    }
+
+    let raw = std.bytes.Bytes.with_capacity(8192)
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    for _i in 0..128 {
+        chunk.clear()
+        let n = std.sys.Net.recv(fd, mut chunk) catch {
+            std.sys.IoError { .. } => break
+        }
+        if n == 0 { break }
+        raw.push_bytes(chunk.view_of())
+        if raw.len() > 1_048_576 { break }
+    }
+
+    let full = raw.to_str() ?? ""
+    if !full.starts_with("HTTP/1.1 200") && !full.starts_with("HTTP/1.0 200") {
+        return .None
+    }
+    let Some(sep) = (try full.find("\r\n\r\n")).ok() else { return .None }
+    let bv: view str = full[(sep + 4)..full.len()]
+    parse_vaultir_search_response(bv.to_owned())
+}

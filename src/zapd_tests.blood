@@ -387,7 +387,7 @@ test "verify: property proof of Mode 2 MicroHead bounded weights and exact singl
 test "stdio: persistent NDJSON worker dispatches ingest, propose, commit, metrics, and quit" {
     let eng = zapd.engine.ZapEngine.new(zapd.controller.ZapConfig {})
     let (ok1, r1) = zapd.stdio_worker.dispatch_ndjson_line(mut eng, "{\"op\":\"health\"}")
-    assert ok1 && r1.contains("1.4.0")
+    assert ok1 && r1.contains("1.5.0")
 
     let (ok2, r2) = zapd.stdio_worker.dispatch_ndjson_line(
         mut eng,
@@ -705,10 +705,11 @@ test "proxy: heal_openai_chat_request locks prefix hash and inject_diagnostic_he
     assert ep is .Some(u) && u.port == 11434 && u.host == "127.0.0.1"
 
     let raw_http = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}")
-    let injected = zapd.proxy.inject_diagnostic_headers(raw_http.view_of(), h2.stable_prefix_hash, 2, "127.0.0.1:11434")
+    let injected = zapd.proxy.inject_diagnostic_headers(raw_http.view_of(), h2.stable_prefix_hash, 2, 3, "127.0.0.1:11434")
     let inj_str = injected.to_str() ?? ""
     assert inj_str.contains("X-ZapD-Prefix-Hash: ${h2.stable_prefix_hash}")
     assert inj_str.contains("X-ZapD-Healed-Lines: 2")
+    assert inj_str.contains("X-ZapD-RAG-Hits: 3")
     assert inj_str.contains("\r\n\r\n{\"ok\":true}")
 }
 
@@ -877,4 +878,21 @@ test "verify: property proof of Mode 2.5 Hybrid DraftTree acyclicity and lossles
         let out = zapd.controller.verify_tree_lossless(tree, base + 3, node_next, 50, mut ctrl, 400)
         out.next_kv_len == 50 + out.emitted_count && out.emitted_count == out.accepted_count + 1
     }
+}
+
+test "vaultir_client: parses VaultIR ctxir MemorySlices and injects in strict Stratum order" {
+    let sample_resp = "{\"ctxir_prefix_hash\":\"abc123\",\"ctxir_memory_slices\":[{\"id\":\"chunk-1\",\"payload\":{\"content\":\"rollback_len = draft_len - accepted\",\"kind\":\"memory\",\"provenance\":{\"scope\":\"repo\",\"source_id\":\"src/controller.blood\",\"version\":null}},\"stratum\":\"memory_slice\"}]}"
+    let rag = zapd.vaultir_client.parse_vaultir_search_response(sample_resp)
+    assert rag is .Some(r) && r.hit_count == 1 && r.ctxir_prefix_hash == "abc123" && r.memory_text.contains("src/controller.blood")
+
+    let req = "{\"model\":\"lfm3\",\"messages\":[{\"role\":\"system\",\"content\":\"Core rules.\\nStep 1 of 2\"},{\"role\":\"user\",\"content\":\"How is rollback_len computed?\"}]}"
+    let q = zapd.compile.extract_last_user_query(req)
+    assert q is .Some(qt) && qt == "How is rollback_len computed?"
+
+    let healer = zapd.lint.PrefixDiffHealer.new()
+    let mem_txt = match rag { .Some(rr) => rr.memory_text, .None => "" }
+    let aug = zapd.compile.heal_and_augment_chat_request(mut healer, req, .Some(mem_txt))?
+    assert aug.healed_lines == 1
+    assert aug.body_json.contains("VaultIR Retrieved MemorySlices")
+    assert aug.body_json.contains("[Runtime Context]")
 }

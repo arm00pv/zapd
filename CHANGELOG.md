@@ -2,6 +2,12 @@
 
 All notable changes to **ZapD** are documented here.
 
+## [v1.5.0] — 2026-12-26
+- **Transparent Native Blood VaultIR Auto-RAG Injection inside `zapd proxy` (`src/vaultir_client.blood`):**
+  - Run `zapd proxy --upstream http://127.0.0.1:11434 --vaultir http://127.0.0.1:8792 --rag-top-k 3` and ANY OpenAI-compatible client (Cursor, Continue, Cline, OpenWebUI, `curl`, `openai` SDK) automatically retrieves deterministic `SortById`-ordered `ctxir` `MemorySlice` blocks from **VaultIR** over `std.sys.Net` — injected strictly between `PinnedPrefix` and `Turn` with **zero Python/LangChain middleware**!
+  - Added `X-ZapD-RAG-Hits` diagnostic response header, `zapd_proxy_rag_injections_total` & `zapd_proxy_rag_slices_total` Prometheus metrics, and a live **VaultIR Auto-RAG Hits** card in `http://127.0.0.1:8791/ui`.
+- **Verification:** **36/36 native Blood tests** (`1,920` `pkg/verify` trials), **`ok: 0 lint findings`**, C11 + C++17 (`6.83x`) + Python SDK + multi-replica HRW failover + live 1-line zero-context Auto-RAG chat through `ZapD v1.5.0` → `VaultIR v0.2.0` (693 repo chunks) → Ollama `lfm3:latest`!
+
 ## [v1.4.0] — 2026-12-26
 - **Mode 2.5 Optional Neural Draft Fusion (`src/neural_fusion.blood`):**
   - Fuses optional external neural draft candidates (tiny draft LM / EAGLE / Medusa logit heads) with ZapD's zero-training Hot SAM + Structural Zap + Warm SAM + Mode 2 Micro-Head under the same DFlash2/DSpark expected-yield survival objective: zero-training SAM wins verbatim code/MCP/RAG spans (`3x–7x`), while neural draft seamlessly takes over on novel creative prose (`2.5x–3.5x`).
