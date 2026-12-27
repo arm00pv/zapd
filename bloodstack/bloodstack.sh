@@ -24,7 +24,7 @@ case "$ACTION" in
   pull-models)
     BASE="https://github.com/arm00pv/pulsenet/releases/download/models-v2.1"
     echo "Downloading BLAKE3-verified PulseNet Specialist Weights -> $DATA_DIR"
-    for f in pulse_embed_v2_1_beir_768d.pnet pulse_embed_v2_8k.btok pulse_code_25M_v2.pnet pulse_code_2k.btok; do
+    for f in pulse_embed_v2_2_beir_768d.pnet pulse_embed_v2_8k.btok pulse_code_25M_v2.pnet pulse_code_2k.btok; do
       echo "  Fetching $f ..."
       curl -sSL "$BASE/$f" -o "$DATA_DIR/$f"
     done

@@ -42,7 +42,7 @@ if ($Action -eq "pull-models") {
     New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
     $baseUrl = "https://github.com/arm00pv/pulsenet/releases/download/models-v2.1"
     $files = @(
-        "pulse_embed_v2_1_beir_768d.pnet",
+        "pulse_embed_v2_2_beir_768d.pnet",
         "pulse_embed_v2_8k.btok",
         "pulse_code_25M_v2.pnet",
         "pulse_code_2k.btok"
