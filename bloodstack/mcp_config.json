@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "vaultir-memory": {
+      "command": "vaultir",
+      "args": ["mcp", "--vault", "memory.vir"]
+    },
+    "cagemcp-firewall": {
+      "command": "cagemcp",
+      "args": ["mcp", "--root", ".", "--audit-log", "cagemcp_audit.b3log"]
+    }
+  }
+}
