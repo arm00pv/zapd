@@ -125,6 +125,8 @@ pub fn query_vaultir(cfg: VaultIrConfig, query_text: str) -> Option<RagInjection
 
     let raw = std.bytes.Bytes.with_capacity(8192)
     let chunk = std.bytes.Bytes.with_capacity(4096)
+    let hdr_end: u64 = std.u64.MAX
+    let content_len: u64 = std.u64.MAX
     for _i in 0..128 {
         chunk.clear()
         let n = std.sys.Net.recv(fd, mut chunk) catch {
@@ -132,6 +134,26 @@ pub fn query_vaultir(cfg: VaultIrConfig, query_text: str) -> Option<RagInjection
         }
         if n == 0 { break }
         raw.push_bytes(chunk.view_of())
+        if hdr_end == std.u64.MAX {
+            let cur_s = raw.to_str() ?? ""
+            if (try cur_s.find("\r\n\r\n")).ok() is .Some(sep) {
+                hdr_end = sep + 4
+                let hv: view str = cur_s[0..sep]
+                let lines = hv.to_owned().lines()
+                for li in 1..lines.len() {
+                    let ln = lines[li].trim()
+                    if ln.starts_with("Content-Length:") || ln.starts_with("content-length:") {
+                        let parts = ln.split(":")
+                        if parts.len() >= 2 {
+                            content_len = std.num.parse_u64(parts[1].trim()) ?? std.u64.MAX
+                        }
+                    }
+                }
+            }
+        }
+        if hdr_end != std.u64.MAX && content_len != std.u64.MAX && raw.len() >= hdr_end + content_len {
+            break
+        }
         if raw.len() > 1_048_576 { break }
     }
 
