@@ -228,6 +228,37 @@ static inline size_t zapd_llama_byte_propose(
     );
 }
 
+static inline size_t zapd_llama_fuse_neural_tree(
+    const uint32_t *prompt_tokens,
+    size_t prompt_len,
+    const uint8_t *prompt_strata,
+    size_t strata_len,
+    const uint32_t *recent_tokens,
+    size_t recent_len,
+    const uint32_t *neural_tokens,
+    size_t neural_len,
+    const uint32_t *neural_conf_milli,
+    size_t neural_conf_len,
+    uint64_t max_branches,
+    uint32_t *out_tokens,
+    uint64_t *out_parents,
+    size_t max_nodes
+) {
+    uint32_t conf_scratch[64];
+    size_t cap = max_nodes < 64 ? max_nodes : 64;
+    return (size_t)zapd_fuse_neural_tree(
+        prompt_tokens, prompt_len,
+        prompt_strata, strata_len,
+        recent_tokens, recent_len,
+        neural_tokens, neural_len,
+        neural_conf_milli, neural_conf_len,
+        max_branches, (uint64_t)cap,
+        out_tokens, cap,
+        out_parents, cap,
+        conf_scratch, cap
+    );
+}
+
 #ifdef __cplusplus
 }
 #endif

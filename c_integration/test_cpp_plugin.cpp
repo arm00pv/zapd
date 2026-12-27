@@ -91,6 +91,10 @@ int main() {
     );
     assert(byte_draft.rfind("_lossless(draft:", 0) == 0);
 
+    // 4. Verify Mode 2.5 Hybrid SAM + Neural DraftTree fusion from C++17
+    const auto hybrid_tree = engine.propose_hybrid_tree({140, 141, 888, 889}, {850, 820, 800, 780}, 3, 16);
+    assert(hybrid_tree.tokens.size() >= 4);
+
     std::printf(
         "[C++17 -> Blood] LlamaSpeculativeEngine OK: tokens=%zu | AR passes=%zu -> ZapD passes=%llu | mean_tau=%.2fx | LOSSLESS=TRUE\n",
         target_continuation.size(),

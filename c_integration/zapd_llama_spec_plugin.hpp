@@ -120,6 +120,37 @@ public:
         return out;
     }
 
+    /// Mode 2.5 Hybrid Neural + Zero-Training SAM Multi-Branch DraftTree.
+    DraftTreeResult propose_hybrid_tree(
+        const std::vector<uint32_t>& neural_tokens,
+        const std::vector<uint32_t>& neural_conf_milli = {},
+        uint64_t max_branches = 3,
+        size_t max_nodes = 24,
+        size_t recent_window = 64
+    ) const {
+        DraftTreeResult out;
+        if (generated_tokens_.empty() || max_nodes == 0) {
+            return out;
+        }
+        out.tokens.resize(max_nodes);
+        out.parents.resize(max_nodes);
+        const size_t recent_len = std::min(recent_window, generated_tokens_.size());
+        const uint32_t* recent_ptr = generated_tokens_.data() + (generated_tokens_.size() - recent_len);
+        const size_t n = zapd_llama_fuse_neural_tree(
+            prompt_tokens_.data(), prompt_tokens_.size(),
+            prompt_strata_.data(), prompt_strata_.size(),
+            recent_ptr, recent_len,
+            neural_tokens.data(), neural_tokens.size(),
+            neural_conf_milli.empty() ? nullptr : neural_conf_milli.data(),
+            neural_conf_milli.size(),
+            max_branches,
+            out.tokens.data(), out.parents.data(), max_nodes
+        );
+        out.tokens.resize(n);
+        out.parents.resize(n);
+        return out;
+    }
+
     /// Verify a flat draft block losslessly, update ZapController, and return exact KV rollback length.
     StepResult commit(
         const std::vector<uint32_t>& draft,

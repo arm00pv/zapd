@@ -338,3 +338,52 @@ pub fn zapd_byte_propose(
     }
     n
 }
+
+/// Mode 2.5 Hybrid Neural + Zero-Training SAM Multi-Branch DraftTree Fusion.
+/// Merges ZapD's zero-training Hot SAM + Mode 2 candidates WITH an external neural draft
+/// (`neural_tokens`, `neural_conf_milli` from a tiny draft LM or EAGLE/Medusa head) into ONE
+/// deduplicated prefix-shared DraftTree verified in a single parallel target forward pass!
+@export("zapd_fuse_neural_tree")
+pub fn zapd_fuse_neural_tree(
+    prompt_tokens: [u32],
+    prompt_strata: [u8],
+    recent_tokens: [u32],
+    neural_tokens: [u32],
+    neural_conf_milli: [u32],
+    max_branches: u64,
+    max_nodes: u64,
+    mut out_tokens: [u32],
+    mut out_parents: [u64],
+    mut out_conf_milli: [u32],
+) -> u64 {
+    if max_branches == 0 || max_nodes == 0 || out_tokens.len() == 0 {
+        return 0
+    }
+    let sam = zapd.sam.SuffixAutomaton.new()
+    let p_start: u64 = if prompt_tokens.len() > 4096 { prompt_tokens.len() - 4096 } else { 0 }
+    for i in p_start..prompt_tokens.len() {
+        let s: u8 = if i < prompt_strata.len() { prompt_strata[i] } else { 3 }
+        sam.extend(prompt_tokens[i], s)
+    }
+    let r_start: u64 = if recent_tokens.len() > 1024 { recent_tokens.len() - 1024 } else { 0 }
+    for i in r_start..recent_tokens.len() {
+        sam.extend(recent_tokens[i], 3)
+    }
+    let query: [u32] = if !recent_tokens.is_empty() { recent_tokens } else { prompt_tokens }
+    let cands: Vec<zapd.sam.CandidateSpan> = []
+    if sam.propose(query, 16, .HotSam) is .Some(s1) {
+        cands.push(move s1)
+    }
+    if zapd.neural_fusion.make_neural_candidate(neural_tokens, neural_conf_milli, 700, 16) is .Some(nc) {
+        cands.push(move nc)
+    }
+    let cap = std.num.min(max_nodes, out_tokens.len())
+    let tree = zapd.controller.build_draft_tree(cands, max_branches, cap)
+    let n = std.num.min(tree.tokens.len(), out_tokens.len())
+    for i in 0..n {
+        out_tokens[i] = tree.tokens[i]
+        if i < out_parents.len() { out_parents[i] = tree.parents[i] }
+        if i < out_conf_milli.len() { out_conf_milli[i] = tree.confidence_milli[i] }
+    }
+    n
+}

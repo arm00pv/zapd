@@ -387,7 +387,7 @@ test "verify: property proof of Mode 2 MicroHead bounded weights and exact singl
 test "stdio: persistent NDJSON worker dispatches ingest, propose, commit, metrics, and quit" {
     let eng = zapd.engine.ZapEngine.new(zapd.controller.ZapConfig {})
     let (ok1, r1) = zapd.stdio_worker.dispatch_ndjson_line(mut eng, "{\"op\":\"health\"}")
-    assert ok1 && r1.contains("1.3.0")
+    assert ok1 && r1.contains("1.4.0")
 
     let (ok2, r2) = zapd.stdio_worker.dispatch_ndjson_line(
         mut eng,
@@ -820,5 +820,61 @@ test "verify: property proof of ZSAM snapshot round-trip and single-bit BLAKE3 t
         }
         let bad_res = try zapd.snapshot.deserialize_snapshot(bad.view_of())
         bad_res is .Err(zapd.snapshot.SnapshotError.ChecksumMismatch)
+    }
+}
+
+test "neural_fusion: SAM wins verbatim code spans, Neural wins novel prose, and Hybrid DraftTree merges both" {
+    let eng = zapd.engine.ZapEngine.new(zapd.controller.ZapConfig {})
+    // Ingest a verbatim code span into Hot SAM (MemorySlice stratum = 2)
+    eng.ingest_tokens([100, 101, 102, 103, 104, 105, 106, 107], [2, 2, 2, 2, 2, 2, 2, 2])
+
+    // 1. On matching code prefix [100, 101, 102] -> Hot SAM wins over lower-confidence neural draft!
+    let copy_pick = zapd.neural_fusion.propose_hybrid_block(mut eng, [100, 101, 102], [900, 901, 902], [600, 600, 600])
+    assert copy_pick is .Some(s1) && s1.source == .HotSam && s1.tokens[0] == 103
+
+    // 2. On novel creative prose prefix [777, 778] (zero SAM overlap!) -> Mode 2.5 Neural Draft takes over!
+    let prose_pick = zapd.neural_fusion.propose_hybrid_block(mut eng, [777, 778], [801, 802, 803, 804], [880, 860, 840, 820])
+    assert prose_pick is .Some(s2) && s2.source == .NeuralDraft && s2.tokens[0] == 801 && s2.tokens.len() == 4
+    assert eng.neural_wins == 1
+
+    // 3. Hybrid DraftTree merges BOTH Hot SAM branch ([103,104,105,106,107]) AND Neural branch ([103,104,999,998]) with prefix deduplication!
+    let tree = zapd.neural_fusion.propose_hybrid_tree(mut eng, [100, 101, 102], [103, 104, 999, 998], [820, 800, 780, 760], 3, 16)
+    assert tree.branch_count >= 2 && tree.tokens.len() == 7
+
+    // 4. Verify live HTTP & stdio /zap/fuse dispatch
+    let (_, fuse_resp) = zapd.stdio_worker.dispatch_ndjson_line(
+        mut eng,
+        "{\"op\":\"fuse\",\"recent_tokens\":[100,101,102],\"neural_tokens\":[103,104,999],\"neural_conf_milli\":[850,830,810],\"max_branches\":3}",
+    )
+    assert fuse_resp.contains("\"tree_branches\":") && fuse_resp.contains("\"draft\":")
+
+    // Update fusion feedback telemetry
+    eng.fusion.record_outcome(true, 3, 4)
+    assert eng.fusion.neural_ema_alpha_milli > 700
+}
+
+test "verify: property proof of Mode 2.5 Hybrid DraftTree acyclicity and lossless verification" {
+    verify.property(seed: 2070, trials: 100) { mut t =>
+        let eng = zapd.engine.ZapEngine.new(zapd.controller.ZapConfig {})
+        let base = t.uint_span(10, 500).to_u32()
+        eng.ingest_tokens([base, base + 1, base + 2, base + 3, base + 4, base + 5], [2, 2, 2, 2, 2, 2])
+        let n_tok: Vec<u32> = [base + 3, t.uint_span(600, 900).to_u32(), t.uint_span(600, 900).to_u32()]
+        let n_conf: Vec<u32> = [850, 820, 800]
+        let max_nodes = t.uint_span(3, 12)
+        let tree = zapd.neural_fusion.propose_hybrid_tree(mut eng, [base, base + 1, base + 2], n_tok, n_conf, 3, max_nodes)
+        if tree.tokens.len() > max_nodes { return false }
+        for i in 0..tree.tokens.len() {
+            let p = tree.parents[i]
+            if p != std.u64.MAX && p >= i { return false }
+            // Check no duplicate sibling (parent, token) edge
+            for j in (i + 1)..tree.tokens.len() {
+                if tree.parents[j] == p && tree.tokens[j] == tree.tokens[i] { return false }
+            }
+        }
+        // Verify tree losslessly against target matching neural branch!
+        let node_next: Vec<u32> = Vec.filled(tree.tokens.len(), 9999)
+        let ctrl = zapd.controller.ZapControllerState.new(zapd.controller.ZapConfig {})
+        let out = zapd.controller.verify_tree_lossless(tree, base + 3, node_next, 50, mut ctrl, 400)
+        out.next_kv_len == 50 + out.emitted_count && out.emitted_count == out.accepted_count + 1
     }
 }

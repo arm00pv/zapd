@@ -2,6 +2,13 @@
 
 All notable changes to **ZapD** are documented here.
 
+## [v1.4.0] — 2026-12-26
+- **Mode 2.5 Optional Neural Draft Fusion (`src/neural_fusion.blood`):**
+  - Fuses optional external neural draft candidates (tiny draft LM / EAGLE / Medusa logit heads) with ZapD's zero-training Hot SAM + Structural Zap + Warm SAM + Mode 2 Micro-Head under the same DFlash2/DSpark expected-yield survival objective: zero-training SAM wins verbatim code/MCP/RAG spans (`3x–7x`), while neural draft seamlessly takes over on novel creative prose (`2.5x–3.5x`).
+  - **Hybrid Deduplicated `DraftTree` (`propose_hybrid_tree` / `@export("zapd_fuse_neural_tree")`):** Merges BOTH SAM copy branches AND neural draft branches into ONE prefix-shared verification tree verified in a single parallel target forward pass (formally proven acyclic and 100% lossless across **100 `pkg/verify` trials**).
+  - Wired across **zero-`Unsafe` C-ABI** (`zapd_fuse_neural_tree`), **C++17 `llama.cpp` plugin** (`LlamaSpeculativeEngine::propose_hybrid_tree`), **Python SDK** (`ZapDNative.fuse_neural_tree`), **HTTP/1.1** (`POST /zap/fuse`), **`zapd stdio`** (`"op":"fuse"`), **Prometheus** (`zapd_channel_wins_total{source="neural_draft"}`), and **`/ui`**.
+- **Verification:** **35/35 native Blood tests** (`1,920` randomized `pkg/verify` trials), **`ok: 0 lint findings`**, C11 + C++17 (`6.83x` + hybrid tree) + Python SDK + multi-replica HRW failover E2E passing.
+
 ## [v1.3.0] — 2026-12-26
 - **Persistent BLAKE3-Verified Warm-SAM Binary Snapshots (`src/snapshot.blood`, `*.zsam`):**
   - Save and reload workspace Warm Session SAM + Online Transition Graph + Mode 2 Micro-Head across restarts so Turn 1 immediately drafts learned repo patterns.

@@ -140,6 +140,20 @@ class ZapDNative:
         ]
         self._lib.zapd_byte_propose.restype = c_u64
 
+        self._lib.zapd_fuse_neural_tree.argtypes = [
+            c_u32_p, c_size,  # prompt_tokens
+            c_u8_p, c_size,   # prompt_strata
+            c_u32_p, c_size,  # recent_tokens
+            c_u32_p, c_size,  # neural_tokens
+            c_u32_p, c_size,  # neural_conf_milli
+            c_u64,            # max_branches
+            c_u64,            # max_nodes
+            c_u32_p, c_size,  # out_tokens
+            c_u64_p, c_size,  # out_parents
+            c_u32_p, c_size,  # out_conf_milli
+        ]
+        self._lib.zapd_fuse_neural_tree.restype = c_u64
+
         self._lib.blood_last_trap_code.argtypes = []
         self._lib.blood_last_trap_code.restype = ctypes.c_int32
 
@@ -224,6 +238,47 @@ class ZapDNative:
         n = int(self._lib.zapd_byte_propose(c_arr, len(cb), r_arr, len(rb), max_bytes, out, max_bytes))
         self._check_trap()
         return bytes(out[:n]).decode("utf-8")
+
+    def fuse_neural_tree(
+        self,
+        prompt_tokens: Sequence[int],
+        recent_tokens: Sequence[int],
+        neural_tokens: Sequence[int],
+        *,
+        neural_conf_milli: Sequence[int] = (),
+        prompt_strata: Sequence[int] = (),
+        max_branches: int = 3,
+        max_nodes: int = 24,
+    ) -> Tuple[List[int], List[int], List[int]]:
+        p_arr = (ctypes.c_uint32 * len(prompt_tokens))(*prompt_tokens) if prompt_tokens else None
+        s_arr = (ctypes.c_uint8 * len(prompt_strata))(*prompt_strata) if prompt_strata else None
+        r_arr = (ctypes.c_uint32 * len(recent_tokens))(*recent_tokens) if recent_tokens else None
+        n_arr = (ctypes.c_uint32 * len(neural_tokens))(*neural_tokens) if neural_tokens else None
+        c_arr = (ctypes.c_uint32 * len(neural_conf_milli))(*neural_conf_milli) if neural_conf_milli else None
+        out_toks = (ctypes.c_uint32 * max_nodes)()
+        out_pars = (ctypes.c_uint64 * max_nodes)()
+        out_conf = (ctypes.c_uint32 * max_nodes)()
+
+        n = int(
+            self._lib.zapd_fuse_neural_tree(
+                p_arr, len(prompt_tokens),
+                s_arr, len(prompt_strata),
+                r_arr, len(recent_tokens),
+                n_arr, len(neural_tokens),
+                c_arr, len(neural_conf_milli),
+                max_branches, max_nodes,
+                out_toks, max_nodes,
+                out_pars, max_nodes,
+                out_conf, max_nodes,
+            )
+        )
+        self._check_trap()
+        u64_max = (1 << 64) - 1
+        return (
+            [int(out_toks[i]) for i in range(n)],
+            [-1 if int(out_pars[i]) == u64_max else int(out_pars[i]) for i in range(n)],
+            [int(out_conf[i]) for i in range(n)],
+        )
 
     def controller_step(
         self,
@@ -359,6 +414,47 @@ class ZapDNative:
         n = int(self._lib.zapd_byte_propose(c_arr, len(cb), r_arr, len(rb), max_bytes, out, max_bytes))
         self._check_trap()
         return bytes(out[:n]).decode("utf-8")
+
+    def fuse_neural_tree(
+        self,
+        prompt_tokens: Sequence[int],
+        recent_tokens: Sequence[int],
+        neural_tokens: Sequence[int],
+        *,
+        neural_conf_milli: Sequence[int] = (),
+        prompt_strata: Sequence[int] = (),
+        max_branches: int = 3,
+        max_nodes: int = 24,
+    ) -> Tuple[List[int], List[int], List[int]]:
+        p_arr = (ctypes.c_uint32 * len(prompt_tokens))(*prompt_tokens) if prompt_tokens else None
+        s_arr = (ctypes.c_uint8 * len(prompt_strata))(*prompt_strata) if prompt_strata else None
+        r_arr = (ctypes.c_uint32 * len(recent_tokens))(*recent_tokens) if recent_tokens else None
+        n_arr = (ctypes.c_uint32 * len(neural_tokens))(*neural_tokens) if neural_tokens else None
+        c_arr = (ctypes.c_uint32 * len(neural_conf_milli))(*neural_conf_milli) if neural_conf_milli else None
+        out_toks = (ctypes.c_uint32 * max_nodes)()
+        out_pars = (ctypes.c_uint64 * max_nodes)()
+        out_conf = (ctypes.c_uint32 * max_nodes)()
+
+        n = int(
+            self._lib.zapd_fuse_neural_tree(
+                p_arr, len(prompt_tokens),
+                s_arr, len(prompt_strata),
+                r_arr, len(recent_tokens),
+                n_arr, len(neural_tokens),
+                c_arr, len(neural_conf_milli),
+                max_branches, max_nodes,
+                out_toks, max_nodes,
+                out_pars, max_nodes,
+                out_conf, max_nodes,
+            )
+        )
+        self._check_trap()
+        u64_max = (1 << 64) - 1
+        return (
+            [int(out_toks[i]) for i in range(n)],
+            [-1 if int(out_pars[i]) == u64_max else int(out_pars[i]) for i in range(n)],
+            [int(out_conf[i]) for i in range(n)],
+        )
 
 
 def run_demo_and_cross_check() -> None:

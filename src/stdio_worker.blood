@@ -33,6 +33,7 @@ pub fn dispatch_ndjson_line(mut eng: zapd.engine.ZapEngine, line: str) -> (bool,
         "reset" => zapd.server.handle_request(mut eng, "POST", "/zap/reset", "")
         "ingest" => zapd.server.handle_request(mut eng, "POST", "/zap/ingest", trimmed)
         "propose" => zapd.server.handle_request(mut eng, "POST", "/zap/propose", trimmed)
+        "fuse" => zapd.server.handle_request(mut eng, "POST", "/zap/fuse", trimmed)
         "commit" => zapd.server.handle_request(mut eng, "POST", "/zap/commit", trimmed)
         "byte_propose" => zapd.server.handle_request(mut eng, "POST", "/zap/byte_propose", trimmed)
         "lint" => zapd.server.handle_request(mut eng, "POST", "/ctx/lint", trimmed)

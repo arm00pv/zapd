@@ -264,7 +264,7 @@ pub fn serve_proxy(
         }
     }
 
-    std.sys.Stdio.write_out("ZapD v1.3.0 Auto-Healing Reverse Proxy + Sidecar (Blood Native)\n")?
+    std.sys.Stdio.write_out("ZapD v1.4.0 Auto-Healing Reverse Proxy + Sidecar (Blood Native)\n")?
     std.sys.Stdio.write_out("  Listen    : http://127.0.0.1:${port}\n")?
     for i in 0..endpoints.len() {
         std.sys.Stdio.write_out("  Upstream ${i} : ${endpoints[i].raw_url}\n")?
