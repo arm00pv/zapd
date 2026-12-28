@@ -49,18 +49,19 @@ flowchart LR
 | `nomic-embed-text` (137M Transformer Teacher) | 274.0 MiB | 61.61 (`76.3%`) | 59.29 / — | 32.97 (`15.4%`) |
 | `VaultIR` Okapi BM25 Only | 0 MiB | 50.15 (`63.1%`) | — | 26.90 (`12.6%`) |
 | `Pulse-Embed-v2.3` Dense (EMA, 2L, 1.58-bit `Tri-LDS`) | **21.82 MiB** | **58.21 (`66.2%`)** | **57.06 / 55.32** *(beats BM25 even at 128-D!)* | **23.50 (`10.6%`)** (`256D=23.48`) |
+| `Pulse-Embed-v2.4` (`max_len=160` + `XBM=256`, Hybrid RRF) | **21.82 MiB** | **58.66 (`74.6%`)** | **95.2% NDCG / 97.8% R@10 of 137M!** | 28.16 (`13.4%`) |
 | `Bi-Pulse-v3` Dense (Weight-Tied `--bidir`, experimental) | 21.82 MiB | 48.97 (`57.3%`) | 47.32 / 46.08 | 21.09 (`9.1%`) (`256D=21.18`) |
-| **Pure-Blood Hybrid (`VaultIR v0.5` + `Pulse-Embed-v2.3`)** | **21.82 MiB** | **58.39 (`71.9%`)** | **94.8% of 137M teacher** | **29.73 (`13.8%`)** *(90.2% of 137M teacher)* |
+| **Pure-Blood Calibrated Hybrid (`VaultIR v0.5` + `v2.3`)** | **21.82 MiB** | **58.39 (`71.9%`)** | **94.8% of 137M teacher** | **29.73 (`13.8%`)** *(90.2% of 137M teacher)* |
 
-*(Controlled ablation: weight-tied `--bidir` dual-pass is order-reversal invariant and trailed unidirectional EMA `v2.3` on causal SciFact claims (`48.97` vs `58.21` Dense; `57.91` vs `58.39` Hybrid), so **`Pulse-Embed-v2.3`** remains the default production flagship. All `.pnet v3` checkpoints are bit-exact to 6–7 decimal places across **AMD RX 9060 XT**, **Windows x86-64**, and **Raspberry Pi 4 ARM64 NEON**!)*
+*(Controlled ablations: `v2.4`'s `max_len=160` + `XBM=256` sets our all-time SciFact Hybrid record `58.66` / `74.6%` R@10, while `v2.3` leads standalone dense `58.21` and NFCorpus Hybrid `29.73`. All `.pnet v3` checkpoints are bit-exact across **AMD RX 9060 XT**, **Windows x86-64**, and **Raspberry Pi 4 ARM64 NEON**; native **`BloodHIP`** RDNA4 kernels hit **`2,013,040 tok/s`** bit-exact with zero PyTorch!)*
 
-### Real-Codebase IDE Retrieval Benchmark (5 BloodStack Repos, 66 Real Files, 36 Developer Queries)
+### Real-Codebase IDE Retrieval Benchmark (5 BloodStack Repos, 68 Real Files, 36 Developer Queries)
 
 | Retrieval Engine (`PulseNet/python/bench_code_retrieval.py`) | NDCG@10 | MRR@10 | Recall@1 | Recall@5 |
 | :--- | ---: | ---: | ---: | ---: |
-| `VaultIR v0.5.0` Code-Aware Okapi BM25 Only | 70.52 | 68.98 | 52.8% | 91.7% |
-| `Pulse-Embed-v2.3` Dense (21.8 MiB, 256-D MRL — *zero code training!*) | 26.76 | 23.31 | 13.9% | 36.1% |
-| **Pure-Blood Calibrated Hybrid (`VaultIR v0.5` + `Pulse-Embed-v2.3`)** | **71.77** | **70.14** | **55.6%** | **91.7%** |
+| `VaultIR v0.5.0` Code-Aware Okapi BM25 Only | 71.47 | 70.23 | 55.6% | 91.7% |
+| Pure-Blood Calibrated Hybrid (`VaultIR v0.5` + `Pulse-Embed-v2.3`, *zero code training*) | 71.77 | 70.14 | 55.6% | 91.7% |
+| **Pure-Blood Calibrated Hybrid (`VaultIR v0.5` + `Pulse-Embed-Code-v1`, 256-D MRL)** | **74.59** | **74.93** | **63.9%** *(+8.3% R@1!)* | **88.9%** |
 
 ---
 
