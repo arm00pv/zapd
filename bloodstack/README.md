@@ -10,7 +10,7 @@
 flowchart LR
     Agent["IDE / Agent / OpenAI SDK<br/>(Claude Code • Cursor • Python)"]
     ZapD["ZapD v1.7.0 (:8791)<br/>Lossless Speculative Proxy + ctxir"]
-    VaultIR["VaultIR v0.5.0 (:8792)<br/>Calibrated Hybrid + Auto-Triple Graph-RAG"]
+    VaultIR["VaultIR v0.6.0 (:8792)<br/>Z-Score Neural-Priority Hybrid + Graph-RAG"]
     CageMCP["CageMCP v0.2.0 (:8793)<br/>Capability Firewall + Secret Redactor"]
     BloodTok["BloodTok v0.1.0 (:8794)<br/>Byte-Level BPE Tokenizer"]
     PulseChat["PulseNet v1.3.0 (:8795)<br/>1.58-bit Tri-LDS Draft/Chat"]
@@ -35,7 +35,7 @@ flowchart LR
 | Port | Pillar | Release | Role & Highlights |
 | :--- | :--- | :--- | :--- |
 | `:8791` | **[ZapD](https://github.com/arm00pv/zapd)** | `v1.7.0` | Universal lossless block-parallel speculative proxy (`2.5–7.0×` pass reduction) + `ctxir` auto-healing (`-63%` TTFT) |
-| `:8792` | **[VaultIR](https://github.com/arm00pv/vaultir)** | `v0.5.0` | Zero-float **Score-Calibrated Hybrid** (`4×`-unrolled `int8` + BM25) + auto-triple Temporal Graph-RAG + MRL client |
+| `:8792` | **[VaultIR](https://github.com/arm00pv/vaultir)** | `v0.6.0` | Zero-float **Neural-Priority Z-Score Hybrid** (`64.22` BEIR SciFact!) + `4×`-unrolled `int8` + BM25 + Auto-Triple Graph-RAG |
 | `:8793` | **[CageMCP](https://github.com/arm00pv/cagemcp)** | `v0.2.0` | Capability-verified MCP firewall + zero-regex secret redactor + BLAKE3-chained `.b3log` audit trail |
 | `:8794` | **[BloodTok](https://github.com/arm00pv/bloodtok)** | `v0.1.0` | Native byte-level BPE tokenizer, trainer, tiktoken loader, and BLAKE3 `.btok` format |
 | `:8795–8797` | **[PulseNet](https://github.com/arm00pv/pulsenet)** | `v1.3.0` | **1.58-bit Non-Transformer `Bi-Pulse` / `Tri-LDS`** (`O(1)` RAM, `0` KV cache) + `5.5×` Pure-Blood kernel + bundled AVX2/NEON `--serve` |
@@ -50,9 +50,9 @@ flowchart LR
 | `VaultIR` Okapi BM25 Only | 0 MiB | 50.15 (`63.1%`) | — | 26.90 (`12.6%`) |
 | **`Pulse-Embed-v2.5` Dense (`BloodHIP` `12.9×`, `max_len=160` + `XBM=256`)** | **21.82 MiB** | **59.76** *(60.30 LIVE!)* | **58.79 / 54.97** *(99.2% of 137M 256D!)* | **23.19 (`9.9%`)** (`256D=22.21`) |
 | **`Pulse-Embed-v2.6` Neural-Priority Hybrid (`3L-2048`, `208-tok`)** | **24.35 MiB** | **64.22 (`78.1%`)** | **+2.61 ABOVE 137M `nomic`!** | **30.32 (`14.2%`)** *(92.0% of 137M!)* |
-| **`Pulse-Embed-MM-v2` (Real Text + Real `CIFAR-10` + Real Human Speech)** | **29.16 MiB** | **54.33** *(beats BM25!)* | **62.5% Real Voice→Txt (`89.2%` T3) / 29.2% Photo→Txt** | — |
+| **`Pulse-Embed-MM-v3` (Neural FSQ: 10k Real Photos + 958 Unseen Voices + Text)** | **29.16 MiB** | **54.60** *(beats BM25!)* | **93.3% Real Voice (`97.9%` T3) / 60.0% Real Photo (`87.3%` T3)!** | — |
 
-*(Zero-PyTorch **`BloodHIP` Phase 3 (`121 KiB` `bloodhip-train`)** trains 1.58-bit `Tri-LDS` natively on RX 9060 XT at **`72,117 train tok/s`** (`ppl 263 → 2.87` in `2.56s`) and exports BLAKE3 `.pnet v3` models directly runnable in Pure Blood! All `.pnet v3` checkpoints are bit-exact across **AMD RX 9060 XT**, **Windows x86-64**, and **Raspberry Pi 4 ARM64 NEON**, and all 5 repos pass `85/85` tests on **`Blood v0.0.25`**!)*
+*(Zero-PyTorch **`BloodHIP`** trains both 1.58-bit LMs (`72,117 tok/s`) AND Contrastive InfoNCE Embedders (`100% R@1` in `1.56s`, `0.9359` vs `0.4035` live in Pure Blood!) natively on AMD RX 9060 XT! All `.pnet v3` checkpoints are bit-exact across **AMD RX 9060 XT**, **Windows x86-64**, and **Raspberry Pi 4 ARM64 NEON**, and all 5 repos pass `85/85` tests on **`Blood v0.0.25`**!)*
 
 ### Real-Codebase IDE Retrieval Benchmark (5 BloodStack Repos, 68 Real Files, 36 Developer Queries)
 
