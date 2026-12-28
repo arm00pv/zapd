@@ -13,8 +13,8 @@ flowchart LR
     VaultIR["VaultIR v0.6.0 (:8792)<br/>Z-Score Neural-Priority Hybrid + Graph-RAG"]
     CageMCP["CageMCP v0.2.0 (:8793)<br/>Capability Firewall + Secret Redactor"]
     BloodTok["BloodTok v0.1.0 (:8794)<br/>Byte-Level BPE Tokenizer"]
-    PulseChat["PulseNet v1.3.0 (:8795)<br/>1.58-bit Tri-LDS Draft/Chat"]
-    PulseEmb["PulseNet v1.3.0 (:8796 / :8797 SIMD)<br/>Bi-Pulse MRL Embedder (0 KV Cache)"]
+    PulseChat["PulseNet v1.4.0 (:8795)<br/>1.58-bit Tri-LDS + Pure-Blood ONNX"]
+    PulseEmb["PulseNet v1.4.0 (:8796 / :8797 SIMD)<br/>Bi-Pulse MRL Embedder (0 KV Cache)"]
     LLM["Any LLM Backend<br/>(Ollama • vLLM • Cloud)"]
 
     Agent --> ZapD
@@ -38,7 +38,7 @@ flowchart LR
 | `:8792` | **[VaultIR](https://github.com/arm00pv/vaultir)** | `v0.6.0` | Zero-float **Neural-Priority Z-Score Hybrid** (`64.22` BEIR SciFact!) + `4×`-unrolled `int8` + BM25 + Auto-Triple Graph-RAG |
 | `:8793` | **[CageMCP](https://github.com/arm00pv/cagemcp)** | `v0.2.0` | Capability-verified MCP firewall + zero-regex secret redactor + BLAKE3-chained `.b3log` audit trail |
 | `:8794` | **[BloodTok](https://github.com/arm00pv/bloodtok)** | `v0.1.0` | Native byte-level BPE tokenizer, trainer, tiktoken loader, and BLAKE3 `.btok` format |
-| `:8795–8797` | **[PulseNet](https://github.com/arm00pv/pulsenet)** | `v1.3.0` | **1.58-bit Non-Transformer `Bi-Pulse` / `Tri-LDS`** (`O(1)` RAM, `0` KV cache) + `5.5×` Pure-Blood kernel + bundled AVX2/NEON `--serve` |
+| `:8795–8797` | **[PulseNet](https://github.com/arm00pv/pulsenet)** | `v1.4.0` | **1.58-bit Non-Transformer `Bi-Pulse` / `Tri-LDS`** (`O(1)` RAM, `0` KV cache) + **Pure-Blood `.pnet → .onnx`** + bundled AVX2/NEON `--serve` |
 
 ---
 
