@@ -49,11 +49,10 @@ flowchart LR
 | `nomic-embed-text` (137M Transformer Teacher) | 274.0 MiB | 61.61 (`76.3%`) | 59.29 / — | 32.97 (`15.4%`) |
 | `VaultIR` Okapi BM25 Only | 0 MiB | 50.15 (`63.1%`) | — | 26.90 (`12.6%`) |
 | **`Pulse-Embed-v2.5` Dense (`BloodHIP` `12.9×`, `max_len=160` + `XBM=256`)** | **21.82 MiB** | **59.76** *(60.30 LIVE!)* | **58.79 / 54.97** *(99.2% of 137M 256D!)* | **23.19 (`9.9%`)** (`256D=22.21`) |
-| **`Pulse-Embed-MM-v1` (Unified Text + RGB Vision + 16 kHz Audio)** | **29.16 MiB** | **59.84** *(0 forgetting!)* | **93.1% T→Img (`94.4%` 256D) / 92.4% T→Aud!** | — |
-| `Pulse-Embed-v2.4` (`max_len=160` + `XBM=256`, Hybrid RRF) | 21.82 MiB | **58.66 (`74.6%`)** | **95.2% NDCG / 97.8% R@10 of 137M!** | 28.16 (`13.4%`) |
-| **Pure-Blood Calibrated Hybrid (`VaultIR v0.5` + `v2.3`)** | **21.82 MiB** | 58.39 (`71.9%`) | 94.8% of 137M teacher | **29.73 (`13.8%`)** *(90.2% of 137M teacher)* |
+| **`Pulse-Embed-v2.6` Neural-Priority Hybrid (`3L-2048`, `208-tok`)** | **24.35 MiB** | **64.22 (`78.1%`)** | **+2.61 ABOVE 137M `nomic`!** | **30.32 (`14.2%`)** *(92.0% of 137M!)* |
+| **`Pulse-Embed-MM-v2` (Real Text + Real `CIFAR-10` + Real Human Speech)** | **29.16 MiB** | **54.33** *(beats BM25!)* | **62.5% Real Voice→Txt (`89.2%` T3) / 29.2% Photo→Txt** | — |
 
-*(Zero-PyTorch **`BloodHIP` Phase 2** RDNA4 fused forward+backward kernels run **`12.9×` faster** than PyTorch with `8.2e-8` exact gradient parity! All `.pnet v3` checkpoints are bit-exact across **AMD RX 9060 XT**, **Windows x86-64**, and **Raspberry Pi 4 ARM64 NEON**, and all 5 repos pass `85/85` tests on **`Blood v0.0.25`**!)*
+*(Zero-PyTorch **`BloodHIP` Phase 3 (`121 KiB` `bloodhip-train`)** trains 1.58-bit `Tri-LDS` natively on RX 9060 XT at **`72,117 train tok/s`** (`ppl 263 → 2.87` in `2.56s`) and exports BLAKE3 `.pnet v3` models directly runnable in Pure Blood! All `.pnet v3` checkpoints are bit-exact across **AMD RX 9060 XT**, **Windows x86-64**, and **Raspberry Pi 4 ARM64 NEON**, and all 5 repos pass `85/85` tests on **`Blood v0.0.25`**!)*
 
 ### Real-Codebase IDE Retrieval Benchmark (5 BloodStack Repos, 68 Real Files, 36 Developer Queries)
 
