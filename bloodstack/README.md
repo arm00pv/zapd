@@ -1,6 +1,6 @@
 # BloodStack (`v1.0.0`) — The Verified Native Blood AI Infrastructure Backbone
 
-[![Language: Blood](https://img.shields.io/badge/language-Blood%20v0.0.24-dc2626.svg)](https://blood-lang.org/)
+[![Language: Blood](https://img.shields.io/badge/language-Blood%20v0.0.25-dc2626.svg)](https://blood-lang.org/)
 [![Zero Unsafe](https://img.shields.io/badge/std.Unsafe-0-10b981.svg)](https://blood-lang.org/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](../LICENSE)
 
@@ -48,12 +48,12 @@ flowchart LR
 | :--- | ---: | ---: | ---: | ---: |
 | `nomic-embed-text` (137M Transformer Teacher) | 274.0 MiB | 61.61 (`76.3%`) | 59.29 / — | 32.97 (`15.4%`) |
 | `VaultIR` Okapi BM25 Only | 0 MiB | 50.15 (`63.1%`) | — | 26.90 (`12.6%`) |
-| `Pulse-Embed-v2.3` Dense (EMA, 2L, 1.58-bit `Tri-LDS`) | **21.82 MiB** | **58.21 (`66.2%`)** | **57.06 / 55.32** *(beats BM25 even at 128-D!)* | **23.50 (`10.6%`)** (`256D=23.48`) |
-| `Pulse-Embed-v2.4` (`max_len=160` + `XBM=256`, Hybrid RRF) | **21.82 MiB** | **58.66 (`74.6%`)** | **95.2% NDCG / 97.8% R@10 of 137M!** | 28.16 (`13.4%`) |
-| `Bi-Pulse-v3` Dense (Weight-Tied `--bidir`, experimental) | 21.82 MiB | 48.97 (`57.3%`) | 47.32 / 46.08 | 21.09 (`9.1%`) (`256D=21.18`) |
-| **Pure-Blood Calibrated Hybrid (`VaultIR v0.5` + `v2.3`)** | **21.82 MiB** | **58.39 (`71.9%`)** | **94.8% of 137M teacher** | **29.73 (`13.8%`)** *(90.2% of 137M teacher)* |
+| **`Pulse-Embed-v2.5` Dense (`BloodHIP` `12.9×`, `max_len=160` + `XBM=256`)** | **21.82 MiB** | **59.76** *(60.30 LIVE!)* | **58.79 / 54.97** *(99.2% of 137M 256D!)* | **23.19 (`9.9%`)** (`256D=22.21`) |
+| **`Pulse-Embed-MM-v1` (Unified Text + RGB Vision + 16 kHz Audio)** | **29.16 MiB** | **59.84** *(0 forgetting!)* | **93.1% T→Img (`94.4%` 256D) / 92.4% T→Aud!** | — |
+| `Pulse-Embed-v2.4` (`max_len=160` + `XBM=256`, Hybrid RRF) | 21.82 MiB | **58.66 (`74.6%`)** | **95.2% NDCG / 97.8% R@10 of 137M!** | 28.16 (`13.4%`) |
+| **Pure-Blood Calibrated Hybrid (`VaultIR v0.5` + `v2.3`)** | **21.82 MiB** | 58.39 (`71.9%`) | 94.8% of 137M teacher | **29.73 (`13.8%`)** *(90.2% of 137M teacher)* |
 
-*(Controlled ablations: `v2.4`'s `max_len=160` + `XBM=256` sets our all-time SciFact Hybrid record `58.66` / `74.6%` R@10, while `v2.3` leads standalone dense `58.21` and NFCorpus Hybrid `29.73`. All `.pnet v3` checkpoints are bit-exact across **AMD RX 9060 XT**, **Windows x86-64**, and **Raspberry Pi 4 ARM64 NEON**; native **`BloodHIP`** RDNA4 kernels hit **`2,013,040 tok/s`** bit-exact with zero PyTorch!)*
+*(Zero-PyTorch **`BloodHIP` Phase 2** RDNA4 fused forward+backward kernels run **`12.9×` faster** than PyTorch with `8.2e-8` exact gradient parity! All `.pnet v3` checkpoints are bit-exact across **AMD RX 9060 XT**, **Windows x86-64**, and **Raspberry Pi 4 ARM64 NEON**, and all 5 repos pass `85/85` tests on **`Blood v0.0.25`**!)*
 
 ### Real-Codebase IDE Retrieval Benchmark (5 BloodStack Repos, 68 Real Files, 36 Developer Queries)
 
