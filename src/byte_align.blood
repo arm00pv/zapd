@@ -188,7 +188,7 @@ pub fn ByteSuffixAutomaton.propose_bytes(
             match_len = sam.states[state].len
         }
         if sam.states[state].next.get_view(b) is .Some(next_st) {
-            state = next_st.to_owned()
+            state = next_st
             match_len += 1
         } else {
             state = 0
