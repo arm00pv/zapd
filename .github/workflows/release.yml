@@ -17,7 +17,7 @@ jobs:
       - name: Install Blood
         run: |
           curl --retry 5 --retry-delay 2 --retry-all-errors -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh --version 0.0.26 || sh install.sh
+          sh install.sh --version 0.0.30 || sh install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Verify & Build Release Artifacts
         run: |
@@ -46,13 +46,13 @@ jobs:
 
   build-macos:
     name: Build macOS arm64 Archive
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
       - name: Install Blood
         run: |
           curl --retry 5 --retry-delay 2 --retry-all-errors -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh --version 0.0.26 || sh install.sh
+          sh install.sh --version 0.0.30 || sh install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Verify & Build Release Artifacts
         run: |
@@ -89,7 +89,7 @@ jobs:
         run: |
           $tmp = Join-Path $env:TEMP "install-blood.ps1"
           Invoke-WebRequest -UseBasicParsing "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1" -OutFile $tmp
-          pwsh -File $tmp -Version 0.0.26
+          pwsh -File $tmp -Version 0.0.30
           "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Verify & Build Release Artifacts
         shell: pwsh
@@ -136,5 +136,5 @@ jobs:
           ls -la artifacts/
           gh release create "${GITHUB_REF_NAME}" artifacts/* \
             --repo "${GITHUB_REPOSITORY}" \
-            --title "ZapD ${GITHUB_REF_NAME} (Native Blood — Windows, Linux & macOS)" \
+            --title "ZapD ${GITHUB_REF_NAME} (Native Blood â€” Windows, Linux & macOS)" \
             --generate-notes
